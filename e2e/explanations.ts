@@ -6,6 +6,7 @@ import type { ReviewApi } from '../src/extension';
 import { resolveExecutable } from '../src/git/executable.mts';
 import type { CommitNode } from '../src/ui/trees';
 import { poll } from './timeouts';
+import { clickWorkbenchElement, visibleElementExpression } from './workbench';
 
 const explainedLabel = /(?:^| · )解説あり(?: · |$)/u;
 
@@ -68,7 +69,15 @@ export async function checkExplanations(
     '下部パネルを閉じても解説ビューが表示されています',
   );
   await vscode.commands.executeCommand('vsreview.explanation.focus');
-  await vscode.commands.executeCommand('vsreview.openDiff', nested);
+  await clickWorkbenchElement(
+    visibleElementExpression(
+      `Array.from(document.querySelector('#active-frame')?.contentDocument?.querySelectorAll('a[href^="command:vsreview.openExplanationDiff?"]') ?? [])
+        .find(link => link.textContent === 'src/ui/nested.ts')`,
+      '解説の差分リンクが Webview に表示されませんでした',
+    ),
+    'left',
+    'iframe.webview',
+  );
   const skipped = await poll(() => {
     const view = api.getExplanationView();
     return Promise.resolve(

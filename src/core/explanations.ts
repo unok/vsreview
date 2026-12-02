@@ -3,7 +3,7 @@ import { isChangedFile, type ChangedFile } from './gitParsing';
 import { isPositiveInteger, isRecord } from './validation';
 
 // 解説の指示文や出力形式を変えたら上げ、保存済みの解説がどの版で作られたかを区別する。
-export const EXPLANATION_PROMPT_VERSION = 1;
+export const EXPLANATION_PROMPT_VERSION = 2;
 // 上限は diff 本文の UTF-8 バイト数で数える。
 export const EXPLANATION_FILE_MAX_BYTES = 100 * 1024;
 export const EXPLANATION_TOTAL_MAX_BYTES = 400 * 1024;
@@ -51,6 +51,13 @@ function changedFile({ status, path, oldPath }: ChangedFile): ChangedFile {
   return { status, path, ...(oldPath === undefined ? {} : { oldPath }) };
 }
 
+const EXPLANATION_ID_PREFIX = 'F';
+export const EXPLANATION_ID_PATTERN = `${EXPLANATION_ID_PREFIX}[0-9]+`;
+
+function explanationId(index: number): string {
+  return `${EXPLANATION_ID_PREFIX}${index + 1}`;
+}
+
 export function planExplanation(sources: readonly ExplanationSource[]): ExplanationPlan {
   const paths = new Set<string>();
   const entries: PlannedExplanation[] = [];
@@ -78,7 +85,7 @@ export function planExplanation(sources: readonly ExplanationSource[]): Explanat
       continue;
     }
     total += bytes;
-    const request = { id: `F${requests.length + 1}`, file, diff: diff };
+    const request = { id: explanationId(requests.length), file, diff };
     entries.push(request);
     requests.push(request);
   }
@@ -89,6 +96,8 @@ const EXPLANATION_OUTPUT_EXAMPLE = '{"files":[{"id":"F1","markdown":"..."}]}';
 const EXPLANATION_INSTRUCTIONS = [
   'VSReview の差分の解説依頼です。',
   '各ファイルの diff を読み、ファイルごとに何をなぜ変えたかを日本語の Markdown で解説してください。',
+  '解説の本文で、この依頼に載っている他のファイルに触れるときは、そのファイルの ID（F2 など）を使ってください。',
+  'この依頼に載っていないファイルはパスで書いてください。',
   '推測した箇所は推測だと明示してください。',
   `出力は次の形式の JSON だけにしてください。前後に説明文を付けないでください。\n\n${EXPLANATION_OUTPUT_EXAMPLE}`,
   'id には各ファイルの見出しの ID（F1 など）をそのまま使い、ファイルごとに 1 件だけ出力してください。',
@@ -180,6 +189,19 @@ export interface StoredExplanation {
   files: StoredExplanationFile[];
 }
 
+export function explanationFilesById(
+  files: readonly StoredExplanationFile[],
+): ReadonlyMap<string, StoredExplanationFile> {
+  const byId = new Map<string, StoredExplanationFile>();
+  for (const file of files) {
+    // ID を保存していない版 1 の記録にもリンクを付けるため、missing と invalid も含めて送信順から ID を復元する。
+    if ('markdown' in file || file.skipped === 'missing' || file.skipped === 'invalid') {
+      byId.set(explanationId(byId.size), file);
+    }
+  }
+  return byId;
+}
+
 export function explanationRecord(
   plan: ExplanationPlan,
   parsed: ParsedExplanation,
@@ -191,6 +213,7 @@ export function explanationRecord(
     agent: context.agent,
     generatedAt: context.generatedAt,
     promptVersion: EXPLANATION_PROMPT_VERSION,
+    // ID の復元には入力順と、送らなかったファイルの省略理由を使う。
     files: plan.entries.map((entry) => {
       if ('skipped' in entry) {
         return { ...entry.file, skipped: entry.skipped };

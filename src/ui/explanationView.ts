@@ -2,14 +2,26 @@ import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { comparisonKey } from '../core/comparisons';
 import { statusLabel } from '../core/decorations';
-import type { DocumentRef } from '../core/documents';
-import { EXPLANATION_SKIP_LABELS } from '../core/explanations';
+import type { DocumentRef, FileTarget } from '../core/documents';
+import {
+  EXPLANATION_ID_PATTERN,
+  EXPLANATION_SKIP_LABELS,
+  explanationFilesById,
+  type StoredExplanation,
+  type StoredExplanationFile,
+} from '../core/explanations';
 import { escapeHtml, renderMarkdown } from '../core/markdown';
 import { snapshotDateLabel } from '../core/presentation';
-import { errorMessage } from './common';
+import { errorMessage, registerCommand } from './common';
 import type { ReviewDocuments } from './documents';
 import type { ExplanationQuery, ReviewExplanations } from './explanations';
 import { NO_DIFF, resolveExplanationRef, type OpenDiff } from './reviewTargets';
+
+const OPEN_EXPLANATION_DIFF = 'openExplanationDiff';
+
+export function registerExplanationViewCommands(context: vscode.ExtensionContext, view: ExplanationView): void {
+  registerCommand(context, OPEN_EXPLANATION_DIFF, (...args) => view.openLinkedDiff(...args));
+}
 
 type State = 'noDiff' | 'notDiff' | 'none' | 'loading' | 'explained' | 'skipped' | 'missing' | 'unreadable' | 'failed';
 export interface ExplanationViewSnapshot {
@@ -26,7 +38,11 @@ const paragraph = (message: string) => `<p>${escapeHtml(message)}</p>`;
 const LOADING = '解説を読み込み中';
 const loadFailure = (message: string) => paragraph(`解説の読み込みに失敗しました。 ${message}`);
 
-function content(ref: DocumentRef, query: ExplanationQuery): { state: State; body: string } {
+function content(
+  ref: DocumentRef,
+  query: ExplanationQuery,
+  renderBody: (record: StoredExplanation, markdown: string) => string,
+): { state: State; body: string } {
   const { record, file } = query;
   switch (record.kind) {
     case 'found': {
@@ -38,7 +54,7 @@ function content(ref: DocumentRef, query: ExplanationQuery): { state: State; bod
       }
       const { generatedAt, agent } = record.explanation;
       const metadata = paragraph(`${snapshotDateLabel(generatedAt)} · ${agent}`);
-      return { state: 'explained', body: metadata + renderMarkdown(file.markdown) };
+      return { state: 'explained', body: metadata + renderBody(record.explanation, file.markdown) };
     }
     case 'loading':
       return { state: 'loading', body: paragraph(LOADING) };
@@ -56,9 +72,17 @@ function content(ref: DocumentRef, query: ExplanationQuery): { state: State; bod
   }
 }
 
+interface ExplanationLinks {
+  token: string;
+  record: StoredExplanation;
+  sourcePath: string;
+  files: Map<string, StoredExplanationFile>;
+}
+
 export class ExplanationView implements vscode.WebviewViewProvider, vscode.Disposable {
   private view: vscode.WebviewView | undefined;
   private snapshot: Omit<ExplanationViewSnapshot, 'visible'> | undefined;
+  private links: ExplanationLinks | undefined;
   private nonce = '';
   private generation = 0;
   private subscriptions: vscode.Disposable[] = [];
@@ -67,6 +91,7 @@ export class ExplanationView implements vscode.WebviewViewProvider, vscode.Dispo
     private readonly documents: ReviewDocuments,
     private readonly explanations: ReviewExplanations,
     private readonly persistent: boolean,
+    private readonly openDiff: (target: FileTarget) => Promise<void>,
   ) {}
 
   get current(): ExplanationViewSnapshot | undefined {
@@ -77,7 +102,11 @@ export class ExplanationView implements vscode.WebviewViewProvider, vscode.Dispo
     this.dispose();
     this.view = view;
     this.nonce = randomUUID();
-    view.webview.options = { enableScripts: false, enableCommandUris: false, localResourceRoots: [] };
+    view.webview.options = {
+      enableScripts: false,
+      enableCommandUris: [`vsreview.${OPEN_EXPLANATION_DIFF}`],
+      localResourceRoots: [],
+    };
     this.subscriptions = [
       view.onDidChangeVisibility(() => this.synchronize()),
       view.onDidDispose(() => this.dispose()),
@@ -115,7 +144,7 @@ export class ExplanationView implements vscode.WebviewViewProvider, vscode.Dispo
       await this.explanations.ensureLoaded(ref.repo);
       if (current()) {
         const query = this.explanations.explanation(ref, path);
-        const { state, body } = content(ref, query);
+        const { state, body } = content(ref, query, (record, markdown) => this.renderBody(record, path, markdown));
         this.render(state, body, ref, query.generating, query.generating ? undefined : query.failure);
       }
     } catch (error) {
@@ -130,7 +159,65 @@ export class ExplanationView implements vscode.WebviewViewProvider, vscode.Dispo
     }
   }
 
+  private renderBody(record: StoredExplanation, sourcePath: string, markdown: string): string {
+    // トークンを再利用し、同じ HTML の再代入でスクロール位置が失われるのを防ぐ。
+    const previous = this.links;
+    const links =
+      previous?.record === record && previous.sourcePath === sourcePath
+        ? previous
+        : { token: randomUUID(), record, sourcePath, files: new Map<string, StoredExplanationFile>() };
+    this.links = links;
+    const byId = explanationFilesById(record.files);
+    return renderMarkdown(markdown, {
+      pattern: EXPLANATION_ID_PATTERN,
+      resolve: (id) => {
+        const file = byId.get(id);
+        if (!file) {
+          return undefined;
+        }
+        const label = file.path;
+        if (label === sourcePath) {
+          return { label };
+        }
+        links.files.set(id, file);
+        const query = encodeURIComponent(JSON.stringify([links.token, id]));
+        return { label, href: `command:vsreview.${OPEN_EXPLANATION_DIFF}?${query}` };
+      },
+    });
+  }
+
+  async openLinkedDiff(...args: unknown[]): Promise<void> {
+    const [token, id] = args;
+    const links = this.links;
+    // 古い HTML や、表示中に発行したリンク以外からの実行を拒む。
+    if (args.length !== 2 || !this.view?.visible || !links || token !== links.token || typeof id !== 'string') {
+      return;
+    }
+    const file = links.files.get(id);
+    if (!file) {
+      return;
+    }
+    const tab = vscode.window.tabGroups.activeTabGroup.activeTab;
+    const ref = await resolveExplanationRef(this.documents, await this.documents.openDiffs());
+    // 解決の待機中にビューやタブが変わったら、クリックを取り消す。
+    if (!this.view?.visible || this.links !== links || tab !== vscode.window.tabGroups.activeTabGroup.activeTab) {
+      return;
+    }
+    // 同じ比較の別ファイルへ移った場合は、再描画の前でも古いリンクを拒む。
+    if (!ref || ref.file.path !== links.sourcePath) {
+      return;
+    }
+    // 比較の切り替えや記録の差し替えを、再描画より先に検出する。
+    const { record } = this.explanations.explanation(ref, links.sourcePath);
+    if (record.kind === 'found' && record.explanation === links.record) {
+      await this.openDiff({ ...ref, file });
+    }
+  }
+
   private render(state: State, body: string, ref?: DocumentRef, generating = false, failure?: string): void {
+    if (state !== 'explained') {
+      this.links = undefined;
+    }
     const view = this.view!;
     const heading = ref ? `<h1>${escapeHtml(statusLabel(ref.file.path, ref.file.status))}</h1>` : '';
     const progress = generating ? paragraph('解説を生成中') : '';
@@ -159,6 +246,7 @@ pre { overflow: auto; background: var(--vscode-textCodeBlock-background); }
     ++this.generation;
     this.view = undefined;
     this.snapshot = undefined;
+    this.links = undefined;
     for (const subscription of this.subscriptions.splice(0)) {
       subscription.dispose();
     }
