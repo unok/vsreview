@@ -1,4 +1,4 @@
-import fs, { writeFile } from 'node:fs/promises';
+import fs, { rename, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import type { Uri as VSCodeUri, WebviewView } from 'vscode';
@@ -14,9 +14,10 @@ import { hashId, repositoryId } from '../src/git/repositoryId';
 import { captureUncommittedChanges } from '../src/git/uncommitted';
 import { ReviewDocuments } from '../src/ui/documents';
 import { explanationPermissionKey } from '../src/ui/explanationPermissions';
+import { ReviewExplanations } from '../src/ui/explanations';
 import { PullRequestsTree } from '../src/ui/pullRequests';
 import { RevisionArchives } from '../src/ui/revisionArchives';
-import { revisionUri } from '../src/ui/revisions';
+import { documentRef, revisionUri } from '../src/ui/revisions';
 import * as fixtures from './fixtures';
 import { commitAll } from './gitFixtures';
 import * as mock from './vscodeMock';
@@ -28,9 +29,13 @@ const GENERATION_FAILED = '最後の解説生成に失敗しました';
 const NO_EXPLANATION = 'この比較の解説はまだありません';
 const NOT_DIFF = '>差分ではないので解説なし';
 const RESTART_NOTICE = '解説は再起動で消えます';
+const OPEN_EXPLANATION_DIFF_COMMAND = 'vsreview.openExplanationDiff';
 const file = (path: string) => mock.Uri.file(path) as VSCodeUri;
 const diff = (target: FileTarget, right = revisionUri(target, 'new')) =>
   new mock.TabInputTextDiff(revisionUri(target, 'old'), right);
+const linkHref = (html: string) => /href="(command:vsreview\.openExplanationDiff\?[^"]+)"/.exec(html)![1]!;
+const linkArgs = (href: string) => JSON.parse(decodeURIComponent(href.slice(href.indexOf('?') + 1))) as unknown[];
+const openedDiffs = () => mock.commands.executeCommand.mock.calls.filter(([name]) => name === 'vscode.diff');
 const generate = (node: unknown) => mock.commands.executeCommand('vsreview.generateExplanation', node);
 const answer = (markdown: string) => JSON.stringify({ files: [{ id: 'F1', markdown }] });
 const shown = (view: { webview: { html: string } }, message: string) =>
@@ -164,6 +169,14 @@ it('マニフェストのパネルに解説の Webview を登録し、起動イ�
     expect(container.id).toMatch(/^[a-zA-Z0-9_-]+$/);
   }
   expect(mock.window.registerWebviewViewProvider).toHaveBeenCalledWith(id, expect.anything());
+  expect(manifest.contributes.commands).toContainEqual({
+    command: OPEN_EXPLANATION_DIFF_COMMAND,
+    title: 'VSReview: 解説から差分を開く',
+  });
+  expect(manifest.contributes.menus.commandPalette).toContainEqual({
+    command: OPEN_EXPLANATION_DIFF_COMMAND,
+    when: 'false',
+  });
 });
 
 it('Webview タブでは、直前の解説を表示しない', async () => {
@@ -337,6 +350,202 @@ it('同じ比較でファイルを切り替えたら対応する本文とエス�
   expect(view.webview.html).not.toMatch(/<(?:img|script)\b|\sonerror=["']/);
 });
 
+it('保存済みの解説のリンクから同じ比較のリネーム差分を開く', async () => {
+  const { git, target, save, start } = await fixture();
+  const renamed = { path: 'renamed.ts', oldPath: stable.path, status: 'R' } as const;
+  await rename(join(git.root, stable.path), join(git.root, renamed.path));
+  await writeFile(join(git.root, a.path), '参照元の変更');
+  await commitAll(git.root, 'rename');
+  const commit = (await git.log(0, 1))[0]!;
+  const comparison = { ...target, commit, parent: target.commit.hash };
+  await save(
+    comparison,
+    { ...a, markdown: '`F1` は [F2](https://example.test/F2) を参照' },
+    { ...renamed, skipped: 'missing' },
+  );
+  const { view, writes, select, show, close } = await start();
+  await select(diff(comparison), '<code>a.ts</code> は');
+  expect(view.webview.html).toMatch(
+    /<p><code>a\.ts<\/code> は \[<a href="command:vsreview\.openExplanationDiff\?[^" ]+">renamed\.ts<\/a>\]/,
+  );
+  const href = linkHref(view.webview.html);
+  const args = linkArgs(href);
+  expect(args).toEqual([expect.any(String), 'F2']);
+  const count = writes.mock.calls.length;
+  await show(false);
+  await show(true);
+  expect(linkHref(view.webview.html)).toBe(href);
+  expect(writes).toHaveBeenCalledTimes(count);
+
+  for (const invalid of [
+    [],
+    [args[0]],
+    [args[0], 'F1'],
+    [args[0], 'F20'],
+    [args[0], '../renamed.ts'],
+    [args[0], { repo: '/elsewhere' }],
+    ['another-view', 'F2'],
+    [...args, 'extra'],
+  ]) {
+    await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...invalid);
+  }
+  expect(openedDiffs()).toEqual([]);
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  const [, left] = openedDiffs()[0]!;
+  expect(documentRef(left as VSCodeUri)).toMatchObject({
+    repo: git.root,
+    commit: { hash: commit.hash },
+    parent: target.commit.hash,
+    file: renamed,
+    path: stable.path,
+  });
+
+  await show(false);
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  await show(true);
+  close();
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  expect(openedDiffs()).toHaveLength(1);
+});
+
+it('同じ比較の別ファイルを表示したら新しい本文のリンクだけで差分を開く', async () => {
+  const { target, save, start } = await fixture();
+  await save(target, { ...a, markdown: 'F2 を参照' }, { ...stable, markdown: 'F1 を参照' });
+  const { view, select } = await start();
+  await select(diff(target), '>stable.ts</a> を参照');
+  const oldArgs = linkArgs(linkHref(view.webview.html));
+
+  await select(diff({ ...target, file: stable }), '>a.ts</a> を参照');
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...oldArgs);
+  expect(openedDiffs()).toEqual([]);
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...linkArgs(linkHref(view.webview.html)));
+  expect(openedDiffs()).toHaveLength(1);
+  const [, left] = openedDiffs()[0]!;
+  expect(documentRef(left as VSCodeUri)?.file.path).toBe('a.ts');
+});
+
+it('解説の読み込みに失敗したら以前のリンクを拒否する', async () => {
+  const { target, save, start } = await fixture();
+  await save(target, { ...a, markdown: '変更の解説' }, { ...stable, markdown: 'F1 を参照' });
+  const { view, select, show } = await start();
+  await select(diff({ ...target, file: stable }), '>a.ts</a> を参照');
+  const args = linkArgs(linkHref(view.webview.html));
+
+  await show(false);
+  vi.spyOn(ReviewDocuments.prototype, 'openDiffs').mockRejectedValueOnce(new Error('差分一覧を取得できません'));
+  await show(true);
+  expect(view.webview.html).toContain('解説の読み込みに失敗しました。 差分一覧を取得できません');
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  expect(openedDiffs()).toEqual([]);
+});
+
+it.each(['別ファイル', '別の比較', '対象外のタブ'])('描画前に %s へ移るとリンクを拒否する', async (destination) => {
+  const { target, pr, save, start } = await fixture();
+  await save(target, { ...a, markdown: 'F2 を参照' }, { ...stable, skipped: 'missing' });
+  const { view, select } = await start();
+  await select(diff(target), '>stable.ts</a> を参照');
+  const args = linkArgs(linkHref(view.webview.html));
+  const input =
+    destination === '対象外のタブ'
+      ? new mock.TabInputText(file(join(target.repo, a.path)))
+      : diff(destination === '別ファイル' ? { ...target, file: stable } : pr);
+  // タブの変更が描画に届く前に、画面に残っているリンクをクリックする。
+  const group = mock.window.tabGroups.activeTabGroup;
+  group.activeTab = { input };
+  group.tabs = [group.activeTab];
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  expect(openedDiffs()).toEqual([]);
+  expect(mock.window.showErrorMessage).not.toHaveBeenCalled();
+});
+
+it.each(['タブ移動', '非表示', 'ビューの再作成'])('参照の解決中に %s が起きたらリンクを拒否する', async (change) => {
+  const { target, save, start } = await fixture();
+  await save(target, { ...a, markdown: 'F2 を参照' }, { ...stable, skipped: 'missing' });
+  const { view, select, show, close } = await start();
+  const input = new mock.TabInputText(revisionUri(target, 'new'));
+  await select(input, '>stable.ts</a> を参照');
+  const args = linkArgs(linkHref(view.webview.html));
+  const entered = fixtures.deferred<void>();
+  const resume = fixtures.deferred<void>();
+  const resolve = Reflect.get<ReviewDocuments, 'resolve'>(ReviewDocuments.prototype, 'resolve');
+  vi.spyOn(ReviewDocuments.prototype, 'resolve').mockImplementationOnce(async function (
+    this: ReviewDocuments,
+    ...args
+  ) {
+    const ref = await resolve.call(this, ...args);
+    entered.resolve();
+    await resume.promise;
+    return ref;
+  });
+
+  const click = mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  await entered.promise;
+  try {
+    if (change === 'タブ移動') {
+      // 同じ文書を表示する別のタブに移る。比較・ファイル・トークンは同じ。
+      mock.window.tabGroups.activeTabGroup.activeTab = { input };
+    } else if (change === '非表示') {
+      await show(false);
+    } else {
+      close();
+      await shown(openView().view, '>stable.ts</a> を参照');
+    }
+  } finally {
+    resume.resolve();
+    await click;
+  }
+  expect(openedDiffs()).toEqual([]);
+});
+
+it('記録の読み直し後は再描画の前後とも古いリンクを拒否する', async () => {
+  const { target, save, start } = await fixture();
+  await save(target, { ...a, markdown: 'F2 も確認する' }, { ...stable, skipped: 'missing' });
+  const { api, view, select } = await start();
+  await select(diff(target), '>stable.ts</a> も確認する');
+  const oldHref = linkHref(view.webview.html);
+  const args = linkArgs(oldHref);
+  // 索引の更新後も、再描画を待たせて画面に残ったリンクをクリックする。
+  const redraw = fixtures.deferred<void>();
+  const ensureLoaded = Reflect.get<ReviewExplanations, 'ensureLoaded'>(ReviewExplanations.prototype, 'ensureLoaded');
+  vi.spyOn(ReviewExplanations.prototype, 'ensureLoaded').mockImplementation(function (this: ReviewExplanations, repo) {
+    return redraw.promise.then(() => ensureLoaded.call(this, repo));
+  });
+  try {
+    await save(target, { ...a, markdown: 'F2 を確認した' }, { ...stable, markdown: '参照先の新しい解説' });
+    await mock.commands.executeCommand('vsreview.refresh');
+    const node = { ...target, kind: 'file', file: stable, name: stable.path } as const;
+    await fixtures.waitFor(() => expect(api.commitsTree.getTreeItem(node).description).toBe('解説あり'));
+    expect(linkHref(view.webview.html)).toBe(oldHref);
+    await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+    expect(openedDiffs()).toEqual([]);
+  } finally {
+    redraw.resolve();
+  }
+  await shown(view, '>stable.ts</a> を確認した');
+  expect(linkHref(view.webview.html)).not.toBe(oldHref);
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  expect(openedDiffs()).toEqual([]);
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...linkArgs(linkHref(view.webview.html)));
+  expect(openedDiffs()).toHaveLength(1);
+});
+
+it('作業ツリーを書き換えても解説のリンクから元の未ステージ差分を開く', async () => {
+  const { git, save, start } = await fixture();
+  await writeFile(join(git.root, a.path), '変更1');
+  await writeFile(join(git.root, stable.path), '変更2');
+  const { unstaged, head, createdAt } = await captureUncommittedChanges(git);
+  const target = { ...unstaged, repo: git.root, file: a, uncommitted: { kind: unstaged.kind, head: head!, createdAt } };
+  await save(target, { ...a, markdown: 'F2 を参照' }, { ...stable, markdown: '変更2の解説' });
+  const { view, select } = await start();
+  await select(diff(target), '>stable.ts</a> を参照');
+  const args = linkArgs(linkHref(view.webview.html));
+  await writeFile(join(git.root, stable.path), '後からの編集');
+  await mock.commands.executeCommand(OPEN_EXPLANATION_DIFF_COMMAND, ...args);
+  const [, , right] = openedDiffs()[0]!;
+  expect(documentRef(right as VSCodeUri)).toMatchObject({ file: stable, commit: { hash: unstaged.commit.hash } });
+  expect((await mock.workspace.openTextDocument(right as VSCodeUri)).getText()).toBe('変更2');
+});
+
 it('本文・メタデータと Webview の設定を表示し、非表示・破棄・再表示を扱う', async () => {
   const { target, pr, save, start } = await fixture();
   await save(target, { ...a, markdown: '## 検証方法' });
@@ -346,7 +555,11 @@ it('本文・メタデータと Webview の設定を表示し、非表示・破�
   expect(view.webview.html).toContain('2026-11-26 10:20:30 · claude');
   expect(view.webview.html).toContain('a.ts · 変更');
   expect(view.webview.html).not.toContain(RESTART_NOTICE);
-  expect(view.webview.options).toEqual({ enableScripts: false, enableCommandUris: false, localResourceRoots: [] });
+  expect(view.webview.options).toEqual({
+    enableScripts: false,
+    enableCommandUris: [OPEN_EXPLANATION_DIFF_COMMAND],
+    localResourceRoots: [],
+  });
   const nonce = /<style nonce="([^"]+)">/.exec(view.webview.html)![1];
   expect(view.webview.html).toContain(
     `default-src 'none'; style-src 'nonce-${nonce}'; img-src 'none'; font-src 'none'; form-action 'none'`,

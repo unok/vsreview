@@ -7,6 +7,7 @@ import { join } from 'node:path';
 export async function clickWorkbenchElement(
   locateExpression: string,
   button: 'left' | 'right' = 'left',
+  webviewSelector?: string,
 ): Promise<void> {
   const userData = process.env.VSREVIEW_E2E_USER_DATA;
   assert.ok(userData, 'E2E の user-data-dir が未指定です');
@@ -20,10 +21,13 @@ export async function clickWorkbenchElement(
   const target = targets.find(({ type }) => type === 'page');
   assert.ok(target, 'VS Code の画面が見つかりません');
   const socket = new WebSocket(target.webSocketDebuggerUrl);
-  const wait = <T>(start: (resolve: (value: T) => void, reject: (error: Error) => void) => void): Promise<T> => {
+  const wait = <T>(
+    start: (resolve: (value: T) => void, reject: (error: Error) => void) => void,
+    timeout = E2E_TIMEOUT_MS,
+  ): Promise<T> => {
     let timer: ReturnType<typeof setTimeout>;
     return new Promise<T>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error('CDP の応答が期限内に届きませんでした')), E2E_TIMEOUT_MS);
+      timer = setTimeout(() => reject(new Error('CDP の応答が期限内に届きませんでした')), timeout);
       socket.onclose = () => reject(new Error('CDP の接続が閉じられました'));
       socket.onerror = () => reject(new Error('CDP の接続に失敗しました'));
       start(resolve, reject);
@@ -36,7 +40,12 @@ export async function clickWorkbenchElement(
     });
   };
   let id = 0;
-  const request = (method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> =>
+  const request = (
+    method: string,
+    params: Record<string, unknown>,
+    sessionId?: string,
+    deadline = Date.now() + E2E_TIMEOUT_MS,
+  ): Promise<Record<string, unknown>> =>
     wait((resolve, reject) => {
       const current = ++id;
       socket.onmessage = (event: MessageEvent<string>) => {
@@ -57,29 +66,98 @@ export async function clickWorkbenchElement(
           reject(error instanceof Error ? error : new Error(String(error)));
         }
       };
-      socket.send(JSON.stringify({ id: current, method, params }));
-    });
+      socket.send(JSON.stringify({ id: current, method, params, sessionId }));
+    }, deadline - Date.now());
   try {
     await wait<void>((resolve) => {
       socket.onopen = () => resolve();
     });
-    const evaluated = await request('Runtime.evaluate', {
-      expression: locateExpression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
+    let offset = { x: 0, y: 0 };
+    let frameSession: string | undefined;
+    if (webviewSelector) {
+      // 外側の Webview は別オリジンなので CDP で入り、同一オリジンの内側は contentDocument で参照する。
+      const deadline = Date.now() + E2E_TIMEOUT_MS / 2;
+      let attachError: Error | undefined;
+      while (!frameSession && Date.now() < deadline) {
+        const owner = await request(
+          'Runtime.evaluate',
+          {
+            expression: `(() => {
+              for (const frame of document.querySelectorAll(${JSON.stringify(webviewSelector)})) {
+                const rect = frame.getBoundingClientRect();
+                if (frame.src && rect.width && rect.height) return { src: frame.src, x: rect.x, y: rect.y };
+              }
+            })()`,
+            returnByValue: true,
+          },
+          undefined,
+          deadline,
+        );
+        const frame = (owner.result as { value?: { src: string; x: number; y: number } }).value;
+        if (frame && Date.now() < deadline) {
+          const { targetInfos } = (await request('Target.getTargets', {}, undefined, deadline)) as {
+            targetInfos: { type: string; url: string; targetId: string }[];
+          };
+          const target = targetInfos.find(({ type, url }) => type === 'iframe' && url === frame.src);
+          if (target && Date.now() < deadline) {
+            try {
+              const attached = await request(
+                'Target.attachToTarget',
+                { targetId: target.targetId, flatten: true },
+                undefined,
+                deadline,
+              );
+              frameSession = attached.sessionId as string;
+              offset = frame;
+            } catch (error) {
+              // 遷移でターゲットが消えた場合は iframe の探索からやり直す。
+              if (!(error instanceof Error) || !error.message.includes('No target with given id')) {
+                throw error;
+              }
+              attachError = error;
+            }
+          }
+        }
+        if (!frameSession && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, Math.min(E2E_POLL_MS, deadline - Date.now())));
+        }
+      }
+      if (!frameSession) {
+        throw new Error(`Webview フレームに接続できませんでした (${webviewSelector})`, { cause: attachError });
+      }
+    }
+    const evaluated = await request(
+      'Runtime.evaluate',
+      {
+        expression: locateExpression,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      frameSession,
+    );
     const result = evaluated.result as { value?: { x: number; y: number } };
     if (!result.value || !Number.isFinite(result.value.x) || !Number.isFinite(result.value.y)) {
-      const widget = await request('Runtime.evaluate', {
-        expression: `document.querySelector('.quick-input-widget')?.innerText`,
-        returnByValue: true,
-      });
-      throw new Error(JSON.stringify({ evaluated, widget }));
+      const diagnostic = await request(
+        'Runtime.evaluate',
+        {
+          expression: frameSession
+            ? `({ url: location.href, text: document.body?.innerText,
+                frames: [...document.querySelectorAll('iframe')].map(frame => ({
+                  src: frame.src, text: frame.contentDocument?.body?.innerText
+                })) })`
+            : `document.querySelector('.quick-input-widget')?.innerText`,
+          returnByValue: true,
+        },
+        frameSession,
+      );
+      throw new Error(JSON.stringify({ evaluated, diagnostic }));
     }
-    await request('Input.dispatchMouseEvent', { type: 'mousePressed', ...result.value, button, clickCount: 1 });
+    const { x, y } = result.value;
+    const point = { x: x + offset.x, y: y + offset.y };
+    await request('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button, clickCount: 1 });
     await request('Input.dispatchMouseEvent', {
       type: 'mouseReleased',
-      ...result.value,
+      ...point,
       button,
       clickCount: 1,
     });
@@ -99,7 +177,11 @@ export function visibleElementExpression(elementExpression: string, failureMessa
       const element = ${elementExpression};
       const rect = element?.getBoundingClientRect();
       if (rect?.width > 0 && rect.height > 0) {
-        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+        const frameRect = element.ownerDocument?.defaultView?.frameElement?.getBoundingClientRect();
+        return {
+          x: (frameRect?.x ?? 0) + rect.x + rect.width / 2,
+          y: (frameRect?.y ?? 0) + rect.y + rect.height / 2
+        };
       }
       await new Promise(resolve => setTimeout(resolve, ${E2E_POLL_MS}));
     }

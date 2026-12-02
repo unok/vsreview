@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   EXPLANATION_FILE_MAX_BYTES,
   EXPLANATION_MARKDOWN_MAX_BYTES,
-  EXPLANATION_PROMPT_VERSION,
   EXPLANATION_SKIP_LABELS,
   EXPLANATION_TOTAL_MAX_BYTES,
   ExplanationOutputError,
+  explanationFilesById,
   explanationPrompt,
   explanationRecord,
   isStoredExplanation,
@@ -117,7 +117,10 @@ describe('explanationPrompt', () => {
     expect(prompt).toContain('日本語');
     expect(prompt).toContain('## F1\n\nファイル: "src/a.ts"\n\nステータス: M\n\n```diff\n@@ -1 +1 @@\n-a\n+b\n```');
     expect(prompt).toContain('## F2\n\nファイル: "new.ts"\n\nステータス: R\n\n変更元: "old.ts"\n\n```diff\n\n```');
-    expect(EXPLANATION_PROMPT_VERSION).toBe(1);
+    expect(prompt).toContain(
+      '解説の本文で、この依頼に載っている他のファイルに触れるときは、そのファイルの ID（F2 など）を使ってください。',
+    );
+    expect(prompt).toContain('この依頼に載っていないファイルはパスで書いてください。');
   });
 
   it('指示文・境界文・各ファイルの順に並べる', () => {
@@ -354,7 +357,7 @@ describe('explanationRecord / isStoredExplanation', () => {
       comparison: '["/repo","b","a",null]',
       agent: 'claude',
       generatedAt: '2026-11-26T00:00:00.000Z',
-      promptVersion: EXPLANATION_PROMPT_VERSION,
+      promptVersion: 2,
       files: [
         { status: 'M', path: 'image.png', skipped: 'binary' },
         { status: 'M', path: 'a.ts', markdown: '# a' },
@@ -363,6 +366,40 @@ describe('explanationRecord / isStoredExplanation', () => {
       ],
     });
     expect(isStoredExplanation(JSON.parse(JSON.stringify(record)))).toBe(true);
+  });
+
+  it('保存記録から送信時の ID と変更ファイルを復元する', () => {
+    const plan = planExplanation([
+      { status: 'M', path: 'logo.png', skipped: 'binary' },
+      source('a.ts'),
+      { status: 'M', path: 'vendor/lib', skipped: 'submodule' },
+      source('new.ts', '', { status: 'R', oldPath: 'old.ts' }),
+      source('size.ts', diff(EXPLANATION_FILE_MAX_BYTES + 1)),
+      source('gone.ts', 'deleted', { status: 'D' }),
+      source('b.ts'),
+    ]);
+    const parsed = parseExplanationOutput(
+      output([
+        { id: 'F4', markdown: 'F1 の利用先' },
+        { id: 'F3', markdown: ' ' },
+        { id: 'F1', markdown: 'F2 も変更' },
+      ]),
+      plan.requests.map(({ id }) => id),
+    );
+    const restored: unknown = JSON.parse(JSON.stringify(explanationRecord(plan, parsed, record)));
+    expect(isStoredExplanation(restored)).toBe(true);
+    if (!isStoredExplanation(restored)) {
+      throw new Error('保存記録が不正です');
+    }
+    const files = explanationFilesById(restored.files);
+    expect([...files].map(([id, { path, status, oldPath }]) => [id, path, status, oldPath])).toEqual([
+      ['F1', 'a.ts', 'M', undefined],
+      ['F2', 'new.ts', 'R', 'old.ts'],
+      ['F3', 'gone.ts', 'D', undefined],
+      ['F4', 'b.ts', 'M', undefined],
+    ]);
+    expect([...files.keys()]).toEqual(plan.requests.map(({ id }) => id));
+    expect([...explanationFilesById([])]).toEqual([]);
   });
 
   it('理由ごとの表示文を持つ', () => {

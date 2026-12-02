@@ -29,7 +29,7 @@ import type { CommitTarget } from './core/documents';
 import { ExplanationPermissions } from './ui/explanationPermissions';
 import { ReviewExplanations } from './ui/explanations';
 import { ExplanationCommands, registerExplanationCommands } from './ui/explanationCommands';
-import { ExplanationView, type ExplanationViewSnapshot } from './ui/explanationView';
+import { ExplanationView, registerExplanationViewCommands, type ExplanationViewSnapshot } from './ui/explanationView';
 export interface ReviewApi {
   commentsTree: CommentsTree;
   commitsTree: CommitsTree;
@@ -81,7 +81,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
     store,
     permissions: explanationPermissions,
   });
-  const explanationView = new ExplanationView(documents, explanations, store.persistent);
   const explained = (target: CommitTarget, path: string): boolean => explanations.explained(target, path);
   const commitsTree = new CommitsTree(() => comments.all, access, changedFiles, captureUncommittedChanges, explained);
   const pullRequestsTree = PullRequestsTree.register(commitsTree, changedFiles, {
@@ -93,6 +92,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
   const rewritten = new RewrittenComments(() => rewrittenTargets(comments.all, documents), access, pullRequestReviews);
   const commentsTree = new CommentsTree(() => comments.all, rewritten);
   const diff = new ReviewDiff(documents, access, changedFiles, source, pullRequestReviews, archives);
+  const explanationView = new ExplanationView(documents, explanations, store.persistent, (target) =>
+    diff.openDiff(target),
+  );
   const filesTree = FilesTree.register(documents, access, snapshots, archives);
   const autoRefresh = new AutoRefresh(access, commitsTree, rewritten, documents);
   const app = {
@@ -211,6 +213,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
   );
   registerNavigation(context, documents, access);
   registerReviewCommands(context, app);
+  registerExplanationViewCommands(context, explanationView);
   registerExplanationCommands(
     context,
     new ExplanationCommands({ access, changedFiles, commitsTree, pullRequestsTree, explanations }),

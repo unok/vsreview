@@ -79,10 +79,11 @@ await writeFile(
   String.raw`#!/usr/bin/env node
 const { readFileSync, readdirSync, writeFileSync } = require('node:fs');
 const prompt = readFileSync(0, 'utf8');
-const files = Array.from(prompt.matchAll(/^## (F\d+)\n\nファイル: ("[^"\n]+")$/gm), ([, id, path]) => {
-  const name = JSON.parse(path);
+const inputs = Array.from(prompt.matchAll(/^## (F\d+)\n\nファイル: ("[^"\n]+")$/gm), ([, id, path]) => ({ id, name: JSON.parse(path) }));
+const nested = inputs.find(({ name }) => name === 'src/ui/nested.ts');
+const files = inputs.map(({ id, name }) => {
   const markdown = name === 'src/ui/nested.ts' ? ' \n' : '## テスト用の解説\n\n' + name + ' の差分を読みました。';
-  return { id, markdown };
+  return { id, markdown: name === 'main.ts' && nested ? markdown + '\n\n' + nested.id + ' も確認します。' : markdown };
 });
 const fail = process.env.VSREVIEW_E2E_CLAUDE_FAILURE === '1';
 if (!fail) {

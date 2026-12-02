@@ -230,6 +230,10 @@
         "title": "VSReview: 解説を生成"
       },
       {
+        "command": "vsreview.openExplanationDiff",
+        "title": "VSReview: 解説から差分を開く"
+      },
+      {
         "command": "vsreview.resetExplanationPermissions",
         "title": "VSReview: 解説のための差分送信の許可・拒否をリセット"
       }
@@ -521,6 +525,10 @@
         },
         {
           "command": "vsreview.generateExplanation",
+          "when": "false"
+        },
+        {
+          "command": "vsreview.openExplanationDiff",
           "when": "false"
         }
       ]

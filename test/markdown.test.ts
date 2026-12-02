@@ -57,6 +57,75 @@ describe('escapeHtml', () => {
 });
 
 describe('renderMarkdown', () => {
+  it('参照の解決を渡さなければ ID を文字のまま表示する', () => {
+    expect(renderMarkdown('F2 と `F2`')).toBe('<p>F2 と <code>F2</code></p>');
+  });
+
+  const references = new Map([
+    ['F1', { label: 'a.ts' }],
+    ['F2', { label: 'src/b.ts', href: 'H2' }],
+    ['F3', { label: 'new.ts', href: 'H3' }],
+    ['F4', { label: 'gone.ts', href: 'H4' }],
+    ['F5', { label: `日本語 & <"'> %.ts`, href: 'H5' }],
+  ]);
+
+  it.each([
+    ['F2 を参照', '<p><a href="H2">src/b.ts</a> を参照</p>'],
+    ['F1 の変更', '<p>a.ts の変更</p>'],
+    ['F2と（F3）', '<p><a href="H2">src/b.ts</a>と（<a href="H3">new.ts</a>）</p>'],
+    ['F4', '<p><a href="H4">gone.ts</a></p>'],
+    ['F5', '<p><a href="H5">日本語 &amp; &lt;&quot;&#39;&gt; %.ts</a></p>'],
+    ['UTF2 F20 F2_ _F2 F2x', '<p>UTF2 F20 F2_ _F2 F2x</p>'],
+    ['F0 F02 f2 F999 F999999999999999999999999', '<p>F0 F02 f2 F999 F999999999999999999999999</p>'],
+    ['F2/F2', '<p><a href="H2">src/b.ts</a>/<a href="H2">src/b.ts</a></p>'],
+    ['# **F2**', '<h1><strong><a href="H2">src/b.ts</a></strong></h1>'],
+    ['> F3', '<blockquote><p><a href="H3">new.ts</a></p></blockquote>'],
+    ['`F2` と F2', '<p><code><a href="H2">src/b.ts</a></code> と <a href="H2">src/b.ts</a></p>'],
+    [
+      '- ``F1`` と `F2 と F3` と ` F2 ` と `F999`',
+      '<ul><li><code>a.ts</code> と <code>F2 と F3</code> と <code> F2 </code> と <code>F999</code></li></ul>',
+    ],
+    ['~~~ts\nF2\n~~~\nF3', '<pre><code>F2</code></pre>\n<p><a href="H3">new.ts</a></p>'],
+    ['~~~\nF2', '<pre><code>F2</code></pre>'],
+    [
+      '[F2](https://example.test/F3)',
+      '<p>[<a href="H2">src/b.ts</a>](https://example.test/<a href="H3">new.ts</a>)</p>',
+    ],
+    ['<img src=x onerror="x"> F2', '<p>&lt;img src=x onerror=&quot;x&quot;&gt; <a href="H2">src/b.ts</a></p>'],
+    ['', ''],
+  ])('解説の参照 %j を表示する', (markdown, html) => {
+    expect(renderMarkdown(markdown, { pattern: 'F[0-9]+', resolve: (id) => references.get(id) })).toBe(html);
+  });
+
+  it('数字を参照にする場合もインラインコードを保護する', () => {
+    expect(renderMarkdown('`x` と 1', { pattern: '[0-9]+', resolve: () => ({ label: 'one', href: 'H1' }) })).toBe(
+      '<p><code>x</code> と <a href="H1">one</a></p>',
+    );
+  });
+
+  it('数値の実体参照を保護し、本文とインラインコードの数字を解決する', () => {
+    const numbers = { pattern: '[0-9]+', resolve: () => ({ label: 'one', href: 'H1' }) };
+    expect(renderMarkdown("it's 1", numbers)).toBe('<p>it&#39;s <a href="H1">one</a></p>');
+    expect(renderMarkdown("`'` と `1`", numbers)).toBe(
+      '<p><code>&#39;</code> と <code><a href="H1">one</a></code></p>',
+    );
+  });
+
+  it('名前付きの実体参照を保護し、本文の英字を解決する', () => {
+    expect(renderMarkdown('<>&" amp `&`', { pattern: '[a-z]+', resolve: () => ({ label: 'word', href: 'H2' }) })).toBe(
+      '<p>&lt;&gt;&amp;&quot; <a href="H2">word</a> <code>&amp;</code></p>',
+    );
+  });
+
+  it('参照の属性をエスケープし、パス内の Markdown や参照を再解釈しない', () => {
+    expect(
+      renderMarkdown('`R2\n` と **R2**', {
+        pattern: 'R[0-9]+',
+        resolve: (id) => (id === 'R2' ? { label: '*`R1`.ts', href: `command:test?"&'<>` } : undefined),
+      }),
+    ).toBe('<p><code>R2\n</code> と <strong><a href="command:test?&quot;&amp;&#39;&lt;&gt;">*`R1`.ts</a></strong></p>');
+  });
+
   it.each([
     ['見出し', '# 一\n###### 六 ##', '<h1>一</h1>\n<h6>六</h6>'],
     ['7 個の # は見出しにしない', '####### 七', '<p>####### 七</p>'],

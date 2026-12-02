@@ -1,6 +1,6 @@
 // LLM の出力など信頼できない Markdown を表示用の HTML にする。
-// 全文を先にエスケープし、決まった構文だけをタグにする。属性は番号付きリストの start だけを出す。
-// リンク・画像・生の HTML・表は文字のまま出す。
+// 全文を先にエスケープし、決まった構文だけをタグにする。Markdown のリンク・画像・生の HTML・表は文字のまま出す。
+// 属性は番号付きリストの start と、呼び出し元が解決した参照の href だけ。href には信頼できる値を渡す。
 
 const HTML_ESCAPES: Readonly<Record<string, string>> = {
   '&': '&amp;',
@@ -25,8 +25,26 @@ const ITEM = /^( *)([-*]|\d{1,9}[.)])[ \t]+(.*)$/s;
 // リストの最初の項目よりこの幅以上深い項目・続きの行を、1 段の入れ子として扱う。
 const NESTED_INDENT = 2;
 
-export function renderMarkdown(markdown: string): string {
-  return renderBlocks(escapeHtml(markdown).split(/\r\n|\r|\n/), 0);
+interface MarkdownReference {
+  label: string;
+  href?: string;
+}
+interface ResolveReference {
+  pattern: string;
+  resolve: (word: string) => MarkdownReference | undefined;
+}
+type InlineRenderer = (text: string) => string;
+
+export function renderMarkdown(markdown: string, references?: ResolveReference): string {
+  const patterns = references && {
+    code: new RegExp(`^(?:${references.pattern})$`),
+    words: new RegExp(
+      String.raw`<\d+>|${Object.values(HTML_ESCAPES).join('|')}|(?<!\w)(?:${references.pattern})(?!\w)`,
+      'g',
+    ),
+    resolve: references.resolve,
+  };
+  return renderBlocks(escapeHtml(markdown).split(/\r\n|\r|\n/), 0, (text) => renderInline(text, patterns));
 }
 
 interface ListItem {
@@ -62,19 +80,19 @@ function isBlockStart(line: string): boolean {
   return Boolean(fenceMarker(line)) || HEADING.test(line) || RULE.test(line) || QUOTE.test(line);
 }
 
-function renderBlocks(lines: readonly string[], depth: number): string {
+function renderBlocks(lines: readonly string[], depth: number, inline: InlineRenderer): string {
   const html: string[] = [];
   let paragraph: string[] = [];
   let list: BlockList | undefined;
   const flushParagraph = (): void => {
     if (paragraph.length) {
-      html.push(`<p>${renderInline(paragraph.join('\n'))}</p>`);
+      html.push(`<p>${inline(paragraph.join('\n'))}</p>`);
       paragraph = [];
     }
   };
   const flushList = (): void => {
     if (list) {
-      html.push(renderList(list));
+      html.push(renderList(list, inline));
       list = undefined;
     }
   };
@@ -109,7 +127,7 @@ function renderBlocks(lines: readonly string[], depth: number): string {
     if (heading) {
       flushParagraph();
       const level = heading[1]!.length;
-      html.push(`<h${level}>${renderInline(headingText(heading[2]!))}</h${level}>`);
+      html.push(`<h${level}>${inline(headingText(heading[2]!))}</h${level}>`);
       continue;
     }
     if (RULE.test(line)) {
@@ -130,8 +148,8 @@ function renderBlocks(lines: readonly string[], depth: number): string {
       index--;
       html.push(
         depth < MAX_QUOTE_DEPTH
-          ? `<blockquote>${renderBlocks(quoted, depth + 1)}</blockquote>`
-          : `<p>${renderInline(quoted.join('\n'))}</p>`,
+          ? `<blockquote>${renderBlocks(quoted, depth + 1, inline)}</blockquote>`
+          : `<p>${inline(quoted.join('\n'))}</p>`,
       );
       continue;
     }
@@ -194,13 +212,13 @@ function addToList(list: BlockList, line: string, item: RegExpExecArray | null):
   list.items.push(entry);
 }
 
-function renderList({ start, items }: List): string {
+function renderList({ start, items }: List, inline: InlineRenderer): string {
   const tag = start === undefined ? 'ul' : 'ol';
   const attributes = start !== undefined && start !== 1 ? ` start="${String(start)}"` : '';
   const content = items
     .map(
       ({ parts }) =>
-        `<li>${parts.map((part) => (Array.isArray(part) ? renderInline(part.join('\n')) : renderList(part))).join('')}</li>`,
+        `<li>${parts.map((part) => (Array.isArray(part) ? inline(part.join('\n')) : renderList(part, inline))).join('')}</li>`,
     )
     .join('');
   return `<${tag}${attributes}>${content}</${tag}>`;
@@ -228,15 +246,34 @@ function headingText(text: string): string {
   return text.slice(0, end);
 }
 
-// インラインコードを先に保護してから文全体で強調を処理し、最後にコードを戻す。
+function referenceHtml(reference: MarkdownReference): string {
+  const label = escapeHtml(reference.label);
+  return reference.href === undefined ? label : `<a href="${escapeHtml(reference.href)}">${label}</a>`;
+}
+
+// 強調の後に参照の HTML を差し込むと、ラベル内の Markdown 記号を再解釈せずに済む。
 // 保護の印は「<数字>」で、エスケープ後の入力に「<」は現れないので入力と衝突しない。
-function renderInline(text: string): string {
+function renderInline(
+  text: string,
+  references?: { code: RegExp; words: RegExp; resolve: ResolveReference['resolve'] },
+): string {
   const codes: string[] = [];
-  const protectedText = protectCode(text, codes);
-  return renderEmphasis(protectedText).replace(
-    /<(\d+)>/g,
-    (_, index: string) => `<code>${codes[Number(index)]}</code>`,
-  );
+  let protectedText = protectCode(text, codes);
+  const fragments = codes.map((code) => {
+    const reference = references?.code.test(code) ? references.resolve(code) : undefined;
+    return `<code>${reference ? referenceHtml(reference) : code}</code>`;
+  });
+  if (references) {
+    protectedText = protectedText.replace(references.words, (word) => {
+      const reference = word.startsWith('<') || word.startsWith('&') ? undefined : references.resolve(word);
+      if (!reference) {
+        return word;
+      }
+      fragments.push(referenceHtml(reference));
+      return `<${fragments.length - 1}>`;
+    });
+  }
+  return renderEmphasis(protectedText).replace(/<(\d+)>/g, (_, index: string) => fragments[Number(index)]!);
 }
 
 // バッククォート列を 1 回走査し、同じ長さの次の列と対にする。対にならない列は文字のまま残す。
