@@ -315,13 +315,13 @@ describe('files', () => {
         expect(tree.getTreeItem(node).iconPath).toEqual(ThemeIcon.File);
         expect(tree.getTreeItem(node).description).toBe(side === 'old' ? '' : '開いているファイル');
         expect(tree.getTreeItem(node).command?.command).toBe('vsreview.openRevisionFile');
+        const reveal = vi.mocked((tree.view as unknown as ReturnType<typeof window.createTreeView>).reveal);
+        reveal.mockClear();
         await tree.open(node);
         const document = window.activeTextEditor!.document;
         await tree.synchronize();
         expect(tree.getTreeItem(node).description).toContain('開いているファイル');
-        expect(
-          vi.mocked((tree.view as unknown as ReturnType<typeof window.createTreeView>).reveal),
-        ).toHaveBeenLastCalledWith(node, { select: true, focus: false, expand: true });
+        expect(reveal).not.toHaveBeenCalled();
         expect(document.uri.scheme).toBe('vsreview');
         expect(document.getText()).toBe('const stable = 1;\n');
         const ref = (await documents.resolve(document.uri))!;
@@ -538,7 +538,9 @@ describe('files', () => {
       await tree.synchronize();
       const old = (await tree.getChildren())[0]!;
       const source = (await tree.getChildren(old))[0]!;
-      expect(tree.getTreeItem(source).command?.arguments?.[0]).toMatchObject({
+      const command = tree.getTreeItem(source).command!;
+      expect(command.command).toBe('vsreview.openDiff');
+      expect(tree.targetFrom(command.arguments?.[0])).toMatchObject({
         file: { path: 'z-source', status: 'M' },
       });
     });
@@ -953,6 +955,20 @@ describe('files', () => {
       expect(await tree.getChildren(root)).toEqual([]);
       expect(processes).not.toHaveBeenCalled();
     });
+    it('Files の変更ノードだけが差分の対象を返す', async () => {
+      const { tree } = await setup();
+      await tree.synchronize();
+      const [root] = await tree.getChildren();
+      const nodes = await tree.getChildren(root);
+      const changed = nodes.find((node) => node.path === 'changed')!;
+      const stable = nodes.find((node) => node.path === 'stable')!;
+      for (const argument of [undefined, null, root, stable, { ...changed }]) {
+        expect(tree.targetFrom(argument)).toBeUndefined();
+      }
+      expect(tree.targetFrom(changed)?.file).toEqual({ path: 'changed', status: 'M' });
+      tree.dispose();
+      expect(tree.targetFrom(changed)).toBeUndefined();
+    });
     it('同じスナップショットの側の切替は該当ノードだけを再描画し、開いている側を表示する', async () => {
       const { tree, target, access, documents } = await setup();
       await tree.synchronize();
@@ -968,7 +984,10 @@ describe('files', () => {
       expect(changed).not.toHaveBeenCalledWith(undefined);
       expect(tree.getTreeItem(old).description).toContain('開いているファイル');
       expect(tree.getTreeItem(next).description).toContain('開いているファイル');
-      const argument: unknown = tree.getTreeItem(next).command!.arguments![0];
+      const command = tree.getTreeItem(next).command!;
+      expect(command.command).toBe('vsreview.openDiff');
+      const resolved = tree.targetFrom(command.arguments?.[0]);
+      expect(resolved?.file).toEqual({ path: 'changed', status: 'M' });
       await new ReviewDiff(
         documents,
         access,
@@ -976,14 +995,11 @@ describe('files', () => {
         { gh: unexpectedGh, remote: () => 'origin' },
         { review: () => undefined },
         archiveLease,
-      ).openDiff(argument as FileTarget);
-      expect(commands.executeCommand).toHaveBeenCalledWith(
-        'vscode.diff',
-        revisionUri(target, 'old'),
-        Uri.file(join(target.repo, 'changed')),
-        expect.stringContaining('changed'),
-        expect.anything(),
-      );
+      ).openDiff(resolved!);
+      const [, original, modified] = commands.executeCommand.mock.calls.find(([name]) => name === 'vscode.diff')!;
+      expect(modified).toEqual(Uri.file(join(target.repo, 'changed')));
+      expect((await workspace.openTextDocument(original as vscode.Uri)).getText()).toBe('before');
+      expect((await workspace.openTextDocument(modified as vscode.Uri)).getText()).toBe('after');
     });
     it('非表示中はGitを呼ばず、可視性イベントで最新の差分を表示し、同じ通知では再描画しない', async () => {
       const { tree, target } = await setup();

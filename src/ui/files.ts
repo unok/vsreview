@@ -39,6 +39,7 @@ interface FileRoot {
   snapshot: FileSnapshot;
 }
 export type FileNode = FileRoot | (TreeEntry & { root: FileRoot; parent: FileNode });
+type OpenedFile = { comparison: string; path: string };
 const UNCOMMITTED_UNSUPPORTED = '未コミットの差分は Files ビューに対応していません';
 
 export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disposable {
@@ -55,6 +56,8 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
   private scheduled: Promise<void> | undefined;
   private pendingDiffs: readonly OpenDiff[] | undefined;
   private revealed: string | undefined;
+  private openedFile: OpenedFile | undefined;
+  private openingFile: OpenedFile | undefined;
   private current: FileSnapshot | undefined;
   private active: DocumentRef | undefined;
   private generation = 0;
@@ -88,8 +91,13 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
     view.message = NO_DIFF;
     this.disposables.push(
       view,
-      view.onDidChangeVisibility(() => {
+      view.onDidChangeVisibility(({ visible }) => {
         this.revealed = undefined;
+        // 非表示中の移動にかかわらず、再表示では現在のエディターへ追従する。
+        if (!visible) {
+          this.openedFile = undefined;
+          this.openingFile = undefined;
+        }
         void this.synchronize().catch(showError);
       }),
     );
@@ -171,6 +179,10 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
       return;
     }
     this.selectedFile = ref;
+    // 開く前のエディターを対象に同期が走っても、開く途中の記録は保持する。
+    if (this.openedFile && !this.isOpenedFile(ref, [this.openedFile])) {
+      this.openedFile = undefined;
+    }
     if (ref?.uncommitted) {
       this.active = undefined;
       this.setCurrent(undefined);
@@ -211,13 +223,25 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
       await showRepositoryError(this.access, ref.repo, ref.commit.hash, error);
     }
   }
+  private isOpenedFile(ref: DocumentRef | undefined, files = [this.openedFile, this.openingFile]): boolean {
+    // 差分の左右を切り替えてもツリーを動かさないため、side は照合しない。
+    if (!ref || ref.uncommitted) {
+      return false;
+    }
+    const comparison = comparisonKey(ref);
+    return files.some((file) => file?.path === ref.file.path && file.comparison === comparison);
+  }
   private async refreshActive(state: FileSnapshot, ref: DocumentRef, generation: number): Promise<void> {
     const activeChanged = JSON.stringify(this.active) !== JSON.stringify(ref);
     const previous = this.active;
     const snapshotUnchanged = this.current === state;
     const revealKey = JSON.stringify(ref);
-    const shouldReveal = this.revealed !== revealKey;
-    if (!shouldReveal && !activeChanged) {
+    const suppressReveal = this.isOpenedFile(ref);
+    if (suppressReveal) {
+      // 抑止を解除した後で同じ対象に戻ったとき、改めて reveal できるようにする。
+      this.revealed = undefined;
+    }
+    if (snapshotUnchanged && !activeChanged && (this.revealed === revealKey || suppressReveal)) {
       return;
     }
     const currentNodes = state.roots.map(async (root) => {
@@ -244,13 +268,14 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
         }
       }
     }
-    if (shouldReveal) {
+    if (this.revealed !== revealKey && !this.isOpenedFile(ref)) {
       // reveal は表示補助。失敗しても取得済みのツリーを失わない。
       try {
-        await this.reveal(nodes.slice(0, currentNodes.length), ref.side, generation);
+        await this.reveal(nodes.slice(0, currentNodes.length), ref, generation);
         if (
           generation === this.generation &&
           this.view.visible &&
+          !this.isOpenedFile(ref) &&
           state.roots.every(
             (root, index) => root.empty || fileSide(ref.file, root.side).empty || nodes[index] !== undefined,
           )
@@ -387,22 +412,51 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
         item.command = {
           command: change ? 'vsreview.openDiff' : 'vsreview.openRevisionFile',
           title: change ? '差分を開く' : 'ファイルを開く',
-          arguments: [change ? { ...root.snapshot.target, file: change } : node],
+          arguments: [node],
         };
       }
     }
     return item;
   }
-  async open(argument: unknown): Promise<void> {
-    if (!isRecord(argument) || !this.nodes.has(argument)) {
-      return;
+  private fileFrom(argument: unknown): Exclude<FileNode, FileRoot> | undefined {
+    if (this.disposed || !isRecord(argument) || !this.nodes.has(argument)) {
+      return undefined;
     }
     const node = argument as unknown as FileNode;
-    if (node.kind !== 'file' || node.root.snapshot !== this.current) {
+    return node.kind === 'file' && this.access.isKnown(node.root.snapshot.target.repo) ? node : undefined;
+  }
+  targetFrom(argument: unknown): FileTarget | undefined {
+    const node = this.fileFrom(argument);
+    const file = node && this.change(node);
+    // 描画後に比較が切り替わっても、差分はその項目の比較で開く。
+    return node && file ? { ...node.root.snapshot.target, file } : undefined;
+  }
+  async openWithoutReveal(target: FileTarget, open: () => Promise<boolean>): Promise<void> {
+    if (!this.view.visible) {
+      await open();
+      return;
+    }
+    // タブの通知が open の完了より先に届くため、開く前に記録する。
+    const file = { comparison: comparisonKey(target), path: target.file.path };
+    this.openingFile = file;
+    try {
+      if ((await open()) && this.openingFile === file) {
+        this.openedFile = file;
+      }
+    } finally {
+      // 非表示で消えた記録や、後から開き始めた項目の記録を復元・上書きしない。
+      if (this.openingFile === file) {
+        this.openingFile = undefined;
+      }
+    }
+  }
+  async open(argument: unknown): Promise<void> {
+    const node = this.fileFrom(argument);
+    if (!node || node.root.snapshot !== this.current) {
       return;
     }
     const siblings = await this.getChildren(node.parent);
-    if (!siblings.includes(node)) {
+    if (this.disposed || node.root.snapshot !== this.current || !siblings.includes(node)) {
       return;
     }
     // 未変更ファイルも既存のコメント形式・URIを使うため、両側が存在する M として扱う。
@@ -411,8 +465,9 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
       await vscode.window.showTextDocument(await this.documents.revisionFileUri(revisionRef(target, node.root.side)), {
         preview: false,
       });
+      return true;
     };
-    await this.archives.withLease(show);
+    await this.openWithoutReveal(target, () => this.archives.withLease(show));
   }
   private async find(root: FileRoot, path: string): Promise<FileNode | undefined> {
     const parts = path.split('/');
@@ -426,13 +481,14 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
     return node;
   }
 
-  private async reveal(nodes: (FileNode | undefined)[], side: FileSide, generation: number): Promise<void> {
+  private async reveal(nodes: (FileNode | undefined)[], ref: DocumentRef, generation: number): Promise<void> {
+    const { side } = ref;
     const ordered = nodes
       .filter((node): node is FileNode => Boolean(node))
       .sort((a, b) => Number(this.root(a).side === side) - Number(this.root(b).side === side));
     // 後の reveal が選択を上書きするため、フォーカス側を最後にする。
     for (const node of ordered) {
-      if (this.disposed || generation !== this.generation || !this.view.visible) {
+      if (this.disposed || generation !== this.generation || !this.view.visible || this.isOpenedFile(ref)) {
         return;
       }
       await this.view.reveal(node, { select: this.root(node).side === side, focus: false, expand: true });
@@ -440,6 +496,8 @@ export class FilesTree implements vscode.TreeDataProvider<FileNode>, vscode.Disp
   }
   dispose(): void {
     this.disposed = true;
+    this.openedFile = undefined;
+    this.openingFile = undefined;
     ++this.generation;
     this.snapshots.clear();
     this.disposables.forEach((d) => {

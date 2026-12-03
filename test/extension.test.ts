@@ -9,6 +9,7 @@ import { GitClient, runGit } from '../src/git/client';
 import type * as vscode from 'vscode';
 import {
   workspaceFolder,
+  deferred,
   waitFor,
   extensionContext,
   MemoryState,
@@ -350,6 +351,272 @@ describe('extension', () => {
         expect(await api.filesTree.getChildren()).toEqual([]);
         expect(window.showErrorMessage).toHaveBeenCalledWith('VSReview: コミットが存在しません');
       });
+    });
+    async function setupFilesCommands() {
+      const { directory, git } = await repository();
+      for (const path of ['a.ts', 'b.ts', 'binary.ts', 'stable.ts']) {
+        await writeFile(join(directory, path), 'before');
+      }
+      await commitAll(directory, 'initial');
+      await writeFile(join(directory, 'a.ts'), 'after a');
+      await writeFile(join(directory, 'b.ts'), 'after b');
+      await writeFile(join(directory, 'binary.ts'), '\0binary');
+      await commitAll(directory, 'changed');
+      workspace.workspaceFolders = [workspaceFolder(directory)];
+      const context = extensionContext();
+      const { filesTree: tree, commitsTree } = (await activate(context))!;
+      const view = tree.view as unknown as ReturnType<typeof window.createTreeView>;
+      await waitFor(async () => expect(await commitsTree.getChildren()).toHaveLength(2));
+      const [commit] = await commitsTree.getChildren();
+      const files = (await commitsTree.getChildren(commit)).filter((node) => node.kind === 'file');
+      const a = files.find((node) => node.file.path === 'a.ts')!;
+      const b = files.find((node) => node.file.path === 'b.ts')!;
+      const select = async (input: TabInputTextDiff | undefined) => {
+        window.activeTextEditor = undefined;
+        const group = window.tabGroups.activeTabGroup;
+        group.activeTab = input && { input };
+        group.tabs = group.activeTab ? [group.activeTab] : [];
+        await tree.synchronize();
+      };
+      let beforeDiff: (() => Promise<void>) | undefined;
+      const pauseDiff = () => {
+        const started = deferred<void>();
+        const completed = deferred<void>();
+        beforeDiff = () => {
+          started.resolve();
+          return completed.promise;
+        };
+        return { started, completed };
+      };
+      context.subscriptions.push(
+        commands.registerCommand('vscode.diff', async (left, right) => {
+          const before = beforeDiff;
+          beforeDiff = undefined;
+          await before?.();
+          await tree.synchronize();
+          await select(new TabInputTextDiff(left as vscode.Uri, right as vscode.Uri));
+        }),
+      );
+      Object.assign(view, { visible: true });
+      await commands.executeCommand('vsreview.openDiff', b);
+      await waitFor(async () => expect(await tree.getChildren()).toHaveLength(2));
+      const [old, next] = await tree.getChildren();
+      const nodes = { old: await tree.getChildren(old), new: await tree.getChildren(next) };
+      const file = (path: string, side: 'old' | 'new') => nodes[side].find((node) => node.path === path)!;
+      const click = async (path: string, side: 'old' | 'new' = 'old') => {
+        const command = tree.getTreeItem(file(path, side)).command!;
+        const args: readonly unknown[] = command.arguments ?? [];
+        await commands.executeCommand(command.command, ...args);
+        await tree.synchronize();
+      };
+      const revealed = () =>
+        view.reveal.mock.calls.map(([item, options]) => {
+          const node = item as (typeof nodes.old)[number];
+          return [node.kind === 'root' ? node.side : node.root.side, node.path, options?.select];
+        });
+      view.reveal.mockClear();
+      return { a, b, git, tree, view, select, file, click, revealed, context, pauseDiff };
+    }
+
+    it.each(['old', 'new'] as const)(
+      'Files の %s 側から開いて両側を再描画し、左右の切替では reveal しない',
+      async (side) => {
+        const { a, tree, click, revealed, file, context } = await setupFilesCommands();
+        const changed = vi.fn();
+        context.subscriptions.push(tree.onDidChangeTreeData(changed));
+        await click('a.ts', side);
+        expect(revealed()).toEqual([]);
+        for (const side of ['old', 'new'] as const) {
+          const previous = file('b.ts', side);
+          const opened = file('a.ts', side);
+          expect(changed).toHaveBeenCalledWith(previous);
+          expect(changed).toHaveBeenCalledWith(opened);
+          expect(tree.getTreeItem(previous).description).toBe('');
+          expect(tree.getTreeItem(opened).description).toBe('開いているファイル');
+        }
+        const input = window.tabGroups.activeTabGroup.activeTab!.input as TabInputTextDiff;
+        expect((await workspace.openTextDocument(input.original)).getText()).toBe('before');
+        expect((await workspace.openTextDocument(input.modified)).getText()).toBe('after a');
+        for (const uri of [input.modified, input.original]) {
+          await window.showTextDocument(textDocument(uri, 'content'));
+          await tree.synchronize();
+        }
+        await tree.synchronize({ refresh: true });
+        await commands.executeCommand('vsreview.openDiff', a);
+        expect(revealed()).toEqual([]);
+      },
+    );
+
+    it('別の差分に移動すると追従が戻り、クリックした差分へ戻っても追従する', async () => {
+      const { b, view, click, select, revealed } = await setupFilesCommands();
+      await click('a.ts');
+      const input = window.tabGroups.activeTabGroup.activeTab!.input as TabInputTextDiff;
+      await commands.executeCommand('vsreview.openDiff', b);
+      expect(revealed()).toEqual([
+        ['new', 'b.ts', false],
+        ['old', 'b.ts', true],
+      ]);
+      view.reveal.mockClear();
+      await select(input);
+      expect(revealed()).toEqual([
+        ['new', 'a.ts', false],
+        ['old', 'a.ts', true],
+      ]);
+    });
+
+    it.each(['表示済み', '開く途中'] as const)('Files を閉じて再表示すると %s の差分にも追従する', async (state) => {
+      const { view, click, revealed, tree, pauseDiff } = await setupFilesCommands();
+      const paused = state === '開く途中' ? pauseDiff() : undefined;
+      const opening = click('a.ts');
+      await (paused?.started.promise ?? opening);
+      view.setVisible(false);
+      paused?.completed.resolve();
+      await opening;
+      expect(revealed()).toEqual([]);
+      view.setVisible(true);
+      await tree.synchronize();
+      expect(revealed()).toEqual([
+        ['new', 'a.ts', false],
+        ['old', 'a.ts', true],
+      ]);
+    });
+
+    it.each(['a.ts', 'stable.ts'])('Files の非表示中に %s を開くと、再表示時に追従する', async (path) => {
+      const { tree, view, click, revealed } = await setupFilesCommands();
+      view.setVisible(false);
+      await click(path);
+      expect(revealed()).toEqual([]);
+      view.setVisible(true);
+      await tree.synchronize();
+      expect(revealed()).toEqual([
+        ['new', path, false],
+        ['old', path, true],
+      ]);
+    });
+
+    it('未変更ファイルを開くと左右に印を付け、直前の差分の印を消す', async () => {
+      const { tree, click, file, revealed } = await setupFilesCommands();
+      await click('stable.ts');
+      expect(revealed()).toEqual([]);
+      for (const side of ['old', 'new'] as const) {
+        expect(tree.getTreeItem(file('stable.ts', side)).description).toBe('開いているファイル');
+        expect(tree.getTreeItem(file('b.ts', side)).description).toBe('');
+      }
+    });
+
+    it('バイナリのクリックで案内だけを表示し、次に開いた差分を追従する', async () => {
+      const { a, click, revealed } = await setupFilesCommands();
+      commands.executeCommand.mockClear();
+      window.showInformationMessage.mockClear();
+      await click('binary.ts');
+      expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+        'VSReview: バイナリファイルの差分は表示できません',
+      );
+      expect(commands.executeCommand.mock.calls.filter(([name]) => name === 'vscode.diff')).toEqual([]);
+      expect(revealed()).toEqual([]);
+      await commands.executeCommand('vsreview.openDiff', a);
+      expect(revealed()).toEqual([
+        ['new', 'a.ts', false],
+        ['old', 'a.ts', true],
+      ]);
+    });
+
+    it('バイナリを開けなくても、直前にクリックで開いた差分の左右切替では reveal しない', async () => {
+      const { tree, click, revealed } = await setupFilesCommands();
+      await click('a.ts');
+      const input = window.tabGroups.activeTabGroup.activeTab!.input as TabInputTextDiff;
+      await click('binary.ts');
+      expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+        'VSReview: バイナリファイルの差分は表示できません',
+      );
+      for (const uri of [input.modified, input.original]) {
+        await window.showTextDocument(textDocument(uri, 'content'));
+        await tree.synchronize();
+      }
+      expect(revealed()).toEqual([]);
+    });
+
+    it('未変更ファイルを開けなかった後に同じ文書を別経路で表示すると追従する', async () => {
+      const { b, tree, click, revealed } = await setupFilesCommands();
+      window.showTextDocument.mockRejectedValueOnce(new Error('open failed'));
+      await click('stable.ts');
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: open failed');
+      expect(window.activeTextEditor).toBeUndefined();
+      expect(revealed()).toEqual([]);
+      const target = { ...b, file: { path: 'stable.ts', status: 'M' as const } };
+      await window.showTextDocument(textDocument(revisionUri(target, 'old'), 'before'));
+      await tree.synchronize();
+      expect(revealed()).toEqual([
+        ['new', 'stable.ts', false],
+        ['old', 'stable.ts', true],
+      ]);
+    });
+
+    it('遅れて失敗した差分のクリックは、後から開いた差分の抑止を解除しない', async () => {
+      const { b, click, revealed, pauseDiff } = await setupFilesCommands();
+      const { started, completed } = pauseDiff();
+      const opening = click('a.ts');
+      await started.promise;
+      await click('b.ts');
+      completed.reject(new Error('diff failed'));
+      await opening;
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: diff failed');
+      await commands.executeCommand('vsreview.openDiff', b);
+      expect(revealed()).toEqual([]);
+    });
+
+    it('差分をすべて閉じると抑止を解除し、古い未変更ノードからは開かない', async () => {
+      const { b, tree, view, select, click, revealed } = await setupFilesCommands();
+      await click('b.ts');
+      await select(undefined);
+      window.showTextDocument.mockClear();
+      await click('stable.ts');
+      expect(window.showTextDocument).not.toHaveBeenCalled();
+      expect(await tree.getChildren()).toEqual([]);
+      expect(view.message).toBe('差分を開くと表示します');
+      expect(revealed()).toEqual([]);
+      await commands.executeCommand('vsreview.openDiff', b);
+      expect(revealed()).toEqual([
+        ['new', 'b.ts', false],
+        ['old', 'b.ts', true],
+      ]);
+    });
+
+    it('古い変更ノードからも、描画時点の差分を開く', async () => {
+      const { a, git, click, select, view, revealed } = await setupFilesCommands();
+      await writeFile(join(a.repo, 'a.ts'), 'later a');
+      await commitAll(a.repo, 'later comparison');
+      const [commit] = await git.log(0, 1);
+      const later = { ...a, commit: commit!, parent: a.commit.hash };
+      const laterDiff = new TabInputTextDiff(revisionUri(later, 'old'), revisionUri(later, 'new'));
+      await select(laterDiff);
+      expect((await workspace.openTextDocument(laterDiff.modified)).getText()).toBe('later a');
+      expect(revealed()).toEqual([
+        ['new', 'a.ts', false],
+        ['old', 'a.ts', true],
+      ]);
+      view.reveal.mockClear();
+      await click('a.ts');
+      const input = window.tabGroups.activeTabGroup.activeTab?.input;
+      expect(input).toBeInstanceOf(TabInputTextDiff);
+      const { original, modified } = input as TabInputTextDiff;
+      expect((await workspace.openTextDocument(original)).getText()).toBe('before');
+      expect((await workspace.openTextDocument(modified)).getText()).toBe('after a');
+      expect(revealed()).toEqual([]);
+    });
+
+    it('未コミットの差分に切り替えると抑止を解除する', async () => {
+      const { b, view, select, click, revealed } = await setupFilesCommands();
+      await click('b.ts');
+      const uncommitted = { ...b, uncommitted: { kind: 'staged' as const, createdAt: '2026-11-14T00:00:00Z' } };
+      await select(new TabInputTextDiff(revisionUri(uncommitted, 'old'), revisionUri(uncommitted, 'new')));
+      expect(view.message).toBe('未コミットの差分は Files ビューに対応していません');
+      expect(revealed()).toEqual([]);
+      await commands.executeCommand('vsreview.openDiff', b);
+      expect(revealed()).toEqual([
+        ['new', 'b.ts', false],
+        ['old', 'b.ts', true],
+      ]);
     });
     it('展開文書の警告は文書ごとに一度で、削除・許可リセットのコマンドとタブの LRU が働く', async () => {
       archiveClock();

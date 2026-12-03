@@ -92,9 +92,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
   const rewritten = new RewrittenComments(() => rewrittenTargets(comments.all, documents), access, pullRequestReviews);
   const commentsTree = new CommentsTree(() => comments.all, rewritten);
   const diff = new ReviewDiff(documents, access, changedFiles, source, pullRequestReviews, archives);
-  const explanationView = new ExplanationView(documents, explanations, store.persistent, (target) =>
-    diff.openDiff(target),
-  );
+  const explanationView = new ExplanationView(documents, explanations, store.persistent, async (target) => {
+    await diff.openDiff(target);
+  });
   const filesTree = FilesTree.register(documents, access, snapshots, archives);
   const autoRefresh = new AutoRefresh(access, commitsTree, rewritten, documents);
   const app = {
