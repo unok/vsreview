@@ -1,11 +1,119 @@
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
-import { clickWorkbenchElement } from '../e2e/workbench';
-import { E2E_TIMEOUT_MS, CONTEXT_MENU_SETTLE_MS } from '../e2e/timeouts';
+import { clickWorkbenchElement, visibleElementExpression } from '../e2e/workbench';
+import { E2E_POLL_MS, E2E_TIMEOUT_MS, CONTEXT_MENU_SETTLE_MS } from '../e2e/timeouts';
 import { temporaryDirectory } from './fixtures';
 
 describe('workbench', () => {
+  const overlay = { tagName: 'DIV', getAttribute: () => 'overlay' };
+
+  it('表示待ちは中央に別の要素が重なっている間は待ち、対象の子要素に届く座標を返す', async () => {
+    vi.useFakeTimers();
+    const child = {};
+    let hit: object = overlay;
+    const target = {
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 10 }),
+      ownerDocument: { elementFromPoint: (x: number, y: number) => (x === 10 && y === 5 ? hit : null) },
+      contains: (node: unknown) => node === child,
+    };
+    let coordinates: unknown;
+    const locating = runInNewContext(visibleElementExpression('target', '対象が表示されませんでした'), {
+      target,
+      Date,
+      setTimeout,
+    }) as Promise<{ x: number; y: number }>;
+    const located = locating.then((point) => {
+      coordinates = point;
+    });
+    await vi.advanceTimersByTimeAsync(E2E_POLL_MS);
+    expect(coordinates).toBeUndefined();
+    hit = child;
+    await vi.advanceTimersByTimeAsync(E2E_POLL_MS);
+    await located;
+    expect(coordinates).toEqual({ x: 10, y: 5 });
+  });
+
+  it('表示待ちはフレーム内で対象自身に当たる点を、親フレームの位置を加えた座標で返す', async () => {
+    const elementFromPoint = vi.fn((): unknown => target);
+    const target = {
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 10 }),
+      ownerDocument: {
+        elementFromPoint,
+        defaultView: { frameElement: { getBoundingClientRect: () => ({ x: 100, y: 50 }) } },
+      },
+      contains: (node: unknown) => node === target,
+    };
+    const locating = runInNewContext(visibleElementExpression('target', '対象が表示されませんでした'), {
+      target,
+      Date,
+      setTimeout,
+    }) as Promise<unknown>;
+    await expect(locating).resolves.toEqual({ x: 110, y: 55 });
+    expect(elementFromPoint).toHaveBeenCalledWith(10, 5);
+  });
+
+  it('表示待ちは当たり判定を外すと、中央が覆われていても最初の評価で座標を返す', async () => {
+    vi.useFakeTimers();
+    const target = {
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 20, height: 10 }),
+      ownerDocument: { elementFromPoint: () => overlay },
+      contains: (node: unknown) => node === target,
+    };
+    const locating = runInNewContext(
+      visibleElementExpression('target', '対象が表示されませんでした', { requireHitTarget: false }),
+      { target, Date, setTimeout },
+    ) as Promise<unknown>;
+    let coordinates: unknown;
+    const located = locating.then((point) => {
+      coordinates = point;
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(coordinates).toEqual({ x: 10, y: 5 });
+    await located;
+  });
+
+  it.each([
+    ['要素なし', undefined, '要素が見つかりません'],
+    ['幅が 0', { x: 0, y: 0, width: 0, height: 10 }, '要素の幅または高さが 0 です'],
+    ['高さが 0', { x: 0, y: 0, width: 20, height: 0 }, '要素の幅または高さが 0 です'],
+    ['中央が画面外', { x: -20, y: 0, width: 20, height: 10 }, '中央に当たる要素がありません'],
+    [
+      '中央が覆われたまま',
+      { x: 0, y: 0, width: 20, height: 10 },
+      '中央が別の要素に覆われています (DIV class="overlay")',
+    ],
+  ])('表示待ちは %s なら期限付きで失敗する', async (scenario, rect, detail) => {
+    vi.useFakeTimers();
+    const target = rect && {
+      getBoundingClientRect: () => rect,
+      ownerDocument: {
+        elementFromPoint: (x: number): unknown => {
+          if (x < 0) {
+            return null;
+          }
+          return scenario === '中央が覆われたまま' ? overlay : target;
+        },
+      },
+      contains: (node: unknown) => node === target,
+    };
+    let currentTarget: typeof target = undefined;
+    const locating = runInNewContext(visibleElementExpression('findTarget()', '対象が表示されませんでした'), {
+      findTarget: () => currentTarget,
+      Date,
+      setTimeout,
+    }) as Promise<unknown>;
+    const settled = vi.fn();
+    void locating.then(settled, settled);
+    currentTarget = target;
+    await vi.advanceTimersByTimeAsync(E2E_TIMEOUT_MS / 2 - 1);
+    expect(settled).not.toHaveBeenCalled();
+    const rejected = expect(locating).rejects.toThrow(`対象が表示されませんでした: ${detail}`);
+    await vi.advanceTimersByTimeAsync(E2E_POLL_MS);
+    await rejected;
+  });
+
   it.each(['user-data-dir未設定', '画面なし'])('CDP の接続先がなければ接続せずに拒否する: %s', async (missing) => {
     const directory = await temporaryDirectory();
     await writeFile(join(directory, 'DevToolsActivePort'), '1234\n');

@@ -33,6 +33,8 @@ export async function clickCommentInput(uri: Pick<vscode.Uri, 'toString'>): Prom
       return rect.width > 0 && rect.height > 0;
     })`,
       '表示中のコメント入力欄がありません',
+      // Monaco の textarea の中央にはエディターの表示行が重なり、表示行へのクリックで入力欄にフォーカスが移る。
+      { requireHitTarget: false },
     ),
   );
   await waitForActiveEditor(uri, '指定したコメント入力欄にフォーカスが移りませんでした');

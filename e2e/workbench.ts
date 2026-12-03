@@ -169,22 +169,42 @@ export async function clickWorkbenchElement(
   }
 }
 
-/** 要素を返す式を期限付きで評価し、表示された要素の中央座標を返すページ内の式を作る。 */
-export function visibleElementExpression(elementExpression: string, failureMessage: string): string {
+/**
+ * 寸法のある要素の中央が、その要素または子孫に当たるまで期限付きで待つページ内の式を作る。
+ * 当たり判定は要素が属する文書内の中央 1 点に限り、親フレーム側の遮蔽は判定しない。
+ * requireHitTarget が false の場合は要素の寸法だけを待つ。
+ * 式は、フレーム内の要素なら親フレームの位置を加えた中央座標を返す。
+ */
+export function visibleElementExpression(
+  elementExpression: string,
+  failureMessage: string,
+  options: { requireHitTarget?: boolean } = {},
+): string {
   return `(async () => {
     const deadline = Date.now() + ${E2E_TIMEOUT_MS / 2};
+    const requireHitTarget = ${options.requireHitTarget ?? true};
+    let lastState = '要素が見つかりません';
     while (Date.now() < deadline) {
       const element = ${elementExpression};
       const rect = element?.getBoundingClientRect();
-      if (rect?.width > 0 && rect.height > 0) {
-        const frameRect = element.ownerDocument?.defaultView?.frameElement?.getBoundingClientRect();
-        return {
-          x: (frameRect?.x ?? 0) + rect.x + rect.width / 2,
-          y: (frameRect?.y ?? 0) + rect.y + rect.height / 2
-        };
+      if (!rect) {
+        lastState = '要素が見つかりません';
+      } else if (rect.width > 0 && rect.height > 0) {
+        const x = rect.x + rect.width / 2;
+        const y = rect.y + rect.height / 2;
+        const hit = requireHitTarget ? element.ownerDocument.elementFromPoint(x, y) : null;
+        if (!requireHitTarget || (hit && element.contains(hit))) {
+          const frameRect = element.ownerDocument?.defaultView?.frameElement?.getBoundingClientRect();
+          return { x: (frameRect?.x ?? 0) + x, y: (frameRect?.y ?? 0) + y };
+        }
+        lastState = hit
+          ? '中央が別の要素に覆われています (' + hit.tagName + ' class=' + JSON.stringify(hit.getAttribute('class')) + ')'
+          : '中央に当たる要素がありません';
+      } else {
+        lastState = '要素の幅または高さが 0 です';
       }
       await new Promise(resolve => setTimeout(resolve, ${E2E_POLL_MS}));
     }
-    throw new Error(${JSON.stringify(failureMessage)});
+    throw new Error(${JSON.stringify(failureMessage)} + ': ' + lastState);
   })()`;
 }

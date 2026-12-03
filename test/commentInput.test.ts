@@ -16,6 +16,12 @@ function focusInput(): void {
   window.activeTextEditor = { document: textDocument(uri, '') } as vscode.TextEditor;
 }
 describe('commentInput', () => {
+  const viewLine = { tagName: 'DIV', getAttribute: () => 'view-line' };
+  const coveredInput = {
+    ownerDocument: { elementFromPoint: () => viewLine },
+    contains: () => false,
+  };
+
   afterEach(() => {
     vi.mocked(clickWorkbenchElement).mockReset();
     commands.executeCommand.mockReset();
@@ -38,7 +44,14 @@ describe('commentInput', () => {
           classList: { contains: () => true },
           getBoundingClientRect: () => ({ x: 10, y: 20, width: 40, height: 10 }),
         },
-      ];
+      ].map((button) => {
+        const element = {
+          ...button,
+          ownerDocument: { elementFromPoint: (): unknown => element },
+          contains: (node: unknown) => node === element,
+        };
+        return element;
+      });
       let visible = buttons.slice(0, count);
       let coordinates: unknown;
       vi.mocked(clickWorkbenchElement).mockImplementationOnce(async (expression) => {
@@ -161,6 +174,7 @@ describe('commentInput', () => {
   it('前段の入力欄が表示中でも、指定した文書の入力欄の描画を待つ', async () => {
     vi.useFakeTimers();
     const input = (model: string, x: number) => ({
+      ...coveredInput,
       closest: () => ({ getAttribute: () => model }),
       getBoundingClientRect: () => ({ x, y: 20, width: 40, height: 10 }),
     });
@@ -179,10 +193,10 @@ describe('commentInput', () => {
     inputs.push(input(uri.toString(), 10));
     focusInput();
     await vi.advanceTimersByTimeAsync(E2E_POLL_MS);
-    await pending;
     expect(coordinates).toEqual({ x: 30, y: 25 });
+    await pending;
   });
-  it('描画を待ち、非表示の入力欄を避けて表示中の入力欄をクリックする', async () => {
+  it('非表示の入力欄を避け、表示行が中央に重なる入力欄を描画後にクリックする', async () => {
     vi.useFakeTimers();
     let visible = false;
     const inputs = [
@@ -192,6 +206,7 @@ describe('commentInput', () => {
         getBoundingClientRect: () => ({ x: 100, y: 100, width: 0, height: 10 }),
       },
       {
+        ...coveredInput,
         closest: () => ({ getAttribute: () => uri.toString() }),
         getBoundingClientRect: () => ({ x: 10, y: 20, width: 40, height: 10 }),
       },
@@ -212,8 +227,8 @@ describe('commentInput', () => {
     visible = true;
     focusInput();
     await vi.advanceTimersByTimeAsync(E2E_POLL_MS);
-    await pending;
     expect(coordinates).toEqual({ x: 30, y: 25 });
+    await pending;
     expect(vi.getTimerCount()).toBe(0);
   });
   it('表示されない入力欄は期限付きで失敗する', async () => {
