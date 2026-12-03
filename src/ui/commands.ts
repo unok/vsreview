@@ -120,14 +120,19 @@ export function registerReviewCommands(
     }
   });
   command('openDiff', async (arg) => {
-    const resolved = await documents.targetFrom(arg);
+    const filesTarget = filesTree.targetFrom(arg);
+    const resolved = filesTarget ?? (await documents.targetFrom(arg));
     // ツリー選択では選択時の内容を固定し、URI の再表示では元のスナップショットを保つ。
     const target =
       isRecord(arg) && arg.kind === 'file' && resolved?.uncommitted
         ? await commitsTree.refreshUncommitted(resolved)
         : resolved;
     if (target) {
-      await diff.openDiff(target);
+      if (filesTarget) {
+        await filesTree.openWithoutReveal(filesTarget, () => diff.openDiff(filesTarget));
+      } else {
+        await diff.openDiff(target);
+      }
       await comments.refresh();
     }
   });
@@ -208,10 +213,10 @@ export function registerReviewCommands(
       rewritten: rewritten.has,
     });
   });
-  command('openComment', (arg) => {
+  command('openComment', async (arg) => {
     const comment = comments.all.find((c) => c.id === comments.id(arg));
     if (comment && access.isKnown(comment.repoRoot)) {
-      return diff.openDiff(targetFromComment(comment), comment);
+      await diff.openDiff(targetFromComment(comment), comment);
     }
   });
 }

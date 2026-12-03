@@ -57,12 +57,13 @@ describe('diff', () => {
         { review: () => undefined },
         archiveLease,
       );
-      await diff.openDiff({
+      const opened = await diff.openDiff({
         repo: directory,
         ...change,
         file: change.files[0]!,
         uncommitted: { kind, ...(changes.head ? { head: changes.head } : {}), createdAt: changes.createdAt },
       });
+      expect(opened).toBe(false);
       expect(window.showInformationMessage).toHaveBeenCalledWith(
         expect.stringContaining('スナップショットのオブジェクトが見つからない'),
       );
@@ -96,7 +97,7 @@ describe('diff', () => {
       { review: () => undefined },
       archiveLease,
     );
-    await diff.openDiff(target);
+    expect(await diff.openDiff(target)).toBe(true);
     const call = commands.executeCommand.mock.calls.find(([name]) => name === 'vscode.diff')!;
     expect((await workspace.openTextDocument(call[1] as vscode.Uri)).getText()).toBe('original');
     expect((await workspace.openTextDocument(call[2] as vscode.Uri)).getText()).toBe(
@@ -310,7 +311,7 @@ describe('diff', () => {
       expect.anything(),
     );
     expect(window.setStatusBarMessage).toHaveBeenCalledTimes(3);
-    await diff.openDiff({ ...target, file: { path: 'binary', status: 'A' } });
+    expect(await diff.openDiff({ ...target, file: { path: 'binary', status: 'A' } })).toBe(false);
     expect(window.showInformationMessage).toHaveBeenCalledWith('VSReview: バイナリファイルの差分は表示できません');
     await diff.openAdjacentDiff(1, target);
     expect(commands.executeCommand.mock.calls.find((args) => args[0] === 'vscode.diff')?.[3]).toContain('b (');
@@ -343,10 +344,14 @@ describe('diff', () => {
     await gitAsAuthor(directory, ['commit', '-m', 'gitlink']);
     const sub = (await git.log(0, 1))[0]!;
     commands.executeCommand.mockClear();
-    await diff.openDiff({ repo: directory, parent: sub.hash, commit: sub, file: { status: 'D', path: 'sub' } });
+    expect(
+      await diff.openDiff({ repo: directory, parent: sub.hash, commit: sub, file: { status: 'D', path: 'sub' } }),
+    ).toBe(false);
     expect(commands.executeCommand).not.toHaveBeenCalled();
     expect(window.showInformationMessage).toHaveBeenCalledWith('VSReview: サブモジュールの差分は表示できません');
-    await diff.openDiff({ repo: directory, parent: commit.hash, commit: sub, file: { status: 'A', path: 'sub' } });
+    expect(
+      await diff.openDiff({ repo: directory, parent: commit.hash, commit: sub, file: { status: 'A', path: 'sub' } }),
+    ).toBe(false);
     expect(commands.executeCommand).not.toHaveBeenCalled();
     expect(window.showInformationMessage).toHaveBeenCalledWith('VSReview: サブモジュールの差分は表示できません');
   });

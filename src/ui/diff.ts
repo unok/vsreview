@@ -21,18 +21,17 @@ export class ReviewDiff {
     private readonly pullRequestReviews: Pick<PullRequestReviews, 'review'>,
     private readonly archives: Pick<RevisionArchives, 'withLease'>,
   ) {}
-  async openDiff(target: FileTarget, comment?: ReviewComment): Promise<void> {
-    const show = () => this.showDiff(target, comment);
-    await this.archives.withLease(show);
+  async openDiff(target: FileTarget, comment?: ReviewComment): Promise<boolean> {
+    return this.archives.withLease(() => this.showDiff(target, comment));
   }
-  private async showDiff(target: FileTarget, comment?: ReviewComment): Promise<void> {
+  private async showDiff(target: FileTarget, comment?: ReviewComment): Promise<boolean> {
     const git = this.access.client(target.repo);
     if (target.uncommitted) {
       // HEAD のない staged の親は空ツリーなので、コミットの存在確認から除く。
       const checkParent = target.uncommitted.kind === 'unstaged' || target.uncommitted.head !== undefined;
       if (!(await git.hasCommit(target.commit.hash)) || (checkParent && !(await git.hasCommit(target.parent)))) {
         showInfo('保存したスナップショットのオブジェクトが見つからないため、差分を開けません');
-        return;
+        return false;
       }
     }
     if (target.pullRequest) {
@@ -46,7 +45,7 @@ export class ReviewDiff {
     }
     if (await git.isSubmoduleChange(target.parent, target.commit.hash, target.file)) {
       showInfo('サブモジュールの差分は表示できません');
-      return;
+      return false;
     }
     const old = fileSide(target.file, 'old');
     const next = fileSide(target.file, 'new');
@@ -54,7 +53,7 @@ export class ReviewDiff {
     const newContent = next.empty ? undefined : await git.content(target.commit.hash, next.path);
     if (oldContent?.binary || newContent?.binary) {
       showInfo('バイナリファイルの差分は表示できません');
-      return;
+      return false;
     }
     const { left, right } = await this.documents.diffUris(target);
     const selectedUri = comment?.side === 'old' ? left : right;
@@ -80,6 +79,7 @@ export class ReviewDiff {
         editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
       }
     }
+    return true;
   }
   async openAdjacentDiff(offset: number, argument: unknown): Promise<void> {
     const target = await this.documents.targetFrom(argument);

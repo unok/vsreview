@@ -13,6 +13,7 @@ import { basename, dirname, join } from 'node:path';
 import { statusUri } from '../src/ui/decorations';
 import { parseStatusUri } from '../src/core/decorations';
 import type { ReviewApi } from '../src/extension';
+import type { FileNode } from '../src/ui/files';
 import { checkExplanationFailure, checkExplanations } from './explanations';
 
 async function definition(
@@ -132,12 +133,16 @@ export async function run(): Promise<void> {
   const fileNodes = [...(await api.filesTree.getChildren())];
   let decoratedFiles = 0;
   let unchangedFiles = 0;
+  let oldPackageFile: FileNode | undefined;
   while (fileNodes.length) {
     const node = fileNodes.shift()!;
     const item = api.filesTree.getTreeItem(node);
     assert.ok(item.resourceUri);
     if (node.kind === 'file') {
       assert.equal(item.label, basename(node.path));
+      if (node.root.side === 'old' && node.path === 'packages/crawler/src/main.ts') {
+        oldPackageFile = node;
+      }
     }
     const resource = parseStatusUri(item.resourceUri);
     assert.ok(resource);
@@ -158,6 +163,57 @@ export async function run(): Promise<void> {
   }
   assert.ok(decoratedFiles > 0);
   assert.ok(unchangedFiles > 0);
+  assert.ok(oldPackageFile);
+  const clickedFile = oldPackageFile;
+  const clickedFileSelected = () => {
+    const selected = api.filesTree.view.selection[0];
+    return (
+      selected?.kind === 'file' && selected.root.side === 'old' && selected.path === 'packages/crawler/src/main.ts'
+    );
+  };
+  await api.filesTree.view.reveal(clickedFile, { expand: true, focus: false, select: true });
+  await poll(
+    () => Promise.resolve(clickedFileSelected() ? true : undefined),
+    'Files の変更前側でクリック対象を選択できませんでした',
+  );
+  const expanded: string[] = [];
+  const onExpand = api.filesTree.view.onDidExpandElement(({ element }) => {
+    if (element.kind === 'root' ? element.side === 'new' : element.root.side === 'new') {
+      expanded.push(element.path);
+    }
+  });
+  try {
+    await clickWorkbenchElement(
+      visibleElementExpression(
+        `(() => {
+          const pane = [...document.querySelectorAll('.pane')].find(pane =>
+            pane.querySelector('.pane-header')?.textContent.trim() === 'Files');
+          return pane?.querySelector('.monaco-list-row[aria-selected="true"][aria-label^="packages/crawler/src/main.ts"]');
+        })()`,
+        'Files の変更前側に packages/crawler/src/main.ts が見つかりませんでした',
+      ),
+    );
+    await poll(
+      () =>
+        Promise.resolve(api.filesTree.getTreeItem(clickedFile).description === '開いているファイル' ? true : undefined),
+      'Files でクリックしたファイルの表示が更新されませんでした',
+    );
+    const activeDiff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+    assert.ok(activeDiff instanceof vscode.TabInputTextDiff);
+    await waitForActiveEditor(activeDiff.modified, 'クリックした差分が変更後側で開きませんでした');
+    for (const [side, uri] of [
+      ['Secondary', activeDiff.original],
+      ['Primary', activeDiff.modified],
+    ] as const) {
+      await vscode.commands.executeCommand(`workbench.action.compareEditor.focus${side}Side`);
+      await waitForActiveEditor(uri, `クリックした差分の ${side} 側にフォーカスできませんでした`);
+      await api.filesTree.synchronize();
+      assert.ok(clickedFileSelected(), 'Files の選択がクリックした行から移動しました');
+      assert.deepEqual(expanded, []);
+    }
+  } finally {
+    onExpand.dispose();
+  }
   const nestedFile = nested.find((node) => node.kind === 'file' && node.file.path === 'src/ui/nested.ts');
   assert.ok(nestedFile);
   await vscode.commands.executeCommand('vsreview.openDiff', nestedFile);
