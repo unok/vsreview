@@ -15,10 +15,13 @@ afterEach(() => {
 });
 
 function row(label: string, x: number, width = 40, height = 10) {
-  return {
+  const element = {
     querySelector: (selector: string) => (selector === '.label-name' ? { textContent: label } : null),
     getBoundingClientRect: () => ({ x, y: 20, width, height }),
+    ownerDocument: { elementFromPoint: (): unknown => element },
+    contains: (node: unknown) => node === element,
   };
+  return element;
 }
 function widget(title: string, rows: ReturnType<typeof row>[]) {
   return {
