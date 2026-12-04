@@ -8,7 +8,7 @@ import {
   accessFor,
   reviewComment,
 } from './fixtures';
-import { targetFromComment } from '../src/core/documents';
+import { targetFromComment, type FileTarget } from '../src/core/documents';
 import { ChangedFiles } from '../src/ui/repositories';
 import type * as vscode from 'vscode';
 import { describe, expect, it, vi } from 'vitest';
@@ -57,18 +57,27 @@ describe('diff', () => {
         { review: () => undefined },
         archiveLease,
       );
-      const opened = await diff.openDiff({
+      const target: FileTarget = {
         repo: directory,
         ...change,
         file: change.files[0]!,
         uncommitted: { kind, ...(changes.head ? { head: changes.head } : {}), createdAt: changes.createdAt },
-      });
+      };
+      const opened = await diff.openDiff(target);
       expect(opened).toBe(false);
       expect(window.showInformationMessage).toHaveBeenCalledWith(
         expect.stringContaining('スナップショットのオブジェクトが見つからない'),
       );
       expect(commands.executeCommand.mock.calls.some(([name]) => name === 'vscode.diff')).toBe(false);
       expect(window.showErrorMessage).not.toHaveBeenCalled();
+      window.showInformationMessage.mockClear();
+      const onUnavailable = vi.fn();
+      expect(await diff.openDiff(target, undefined, { onUnavailable })).toBe(false);
+      expect(onUnavailable).toHaveBeenCalledExactlyOnceWith(
+        '保存したスナップショットのオブジェクトが見つからないため、差分を開けません',
+      );
+      expect(window.showInformationMessage).not.toHaveBeenCalled();
+      expect(commands.executeCommand).not.toHaveBeenCalled();
     },
   );
   it.each(['rename', 'delete'])('未コミットの%sを旧パスと空の側を保って開く', async (operation) => {
@@ -89,15 +98,25 @@ describe('diff', () => {
     };
     const access = await accessFor(directory);
     disposeAfter(workspace.registerTextDocumentContentProvider('vsreview', new RevisionProvider(access)));
+    const documents = reviewDocuments(access);
     const diff = new ReviewDiff(
-      reviewDocuments(access),
+      documents,
       access,
       new ChangedFiles(access),
       { gh: unexpectedGh, remote: () => 'origin' },
       { review: () => undefined },
       archiveLease,
     );
-    expect(await diff.openDiff(target)).toBe(true);
+    let canOpen = true;
+    const prepareDiffUris = documents.diffUris.bind(documents);
+    vi.spyOn(documents, 'diffUris').mockImplementationOnce((file) => {
+      canOpen = false;
+      return prepareDiffUris(file);
+    });
+    expect(await diff.openDiff(target, undefined, { canOpen: () => canOpen })).toBe(false);
+    expect(canOpen).toBe(false);
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+    expect(await diff.openDiff(target, undefined, { canOpen: () => true })).toBe(true);
     const call = commands.executeCommand.mock.calls.find(([name]) => name === 'vscode.diff')!;
     expect((await workspace.openTextDocument(call[1] as vscode.Uri)).getText()).toBe('original');
     expect((await workspace.openTextDocument(call[2] as vscode.Uri)).getText()).toBe(
@@ -311,8 +330,15 @@ describe('diff', () => {
       expect.anything(),
     );
     expect(window.setStatusBarMessage).toHaveBeenCalledTimes(3);
-    expect(await diff.openDiff({ ...target, file: { path: 'binary', status: 'A' } })).toBe(false);
+    const binary = { ...target, file: { path: 'binary', status: 'A' as const } };
+    expect(await diff.openDiff(binary)).toBe(false);
     expect(window.showInformationMessage).toHaveBeenCalledWith('VSReview: バイナリファイルの差分は表示できません');
+    window.showInformationMessage.mockClear();
+    const onUnavailable = vi.fn();
+    expect(await diff.openDiff(binary, undefined, { onUnavailable })).toBe(false);
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith('バイナリファイルの差分は表示できません');
+    expect(window.showInformationMessage).not.toHaveBeenCalled();
+    expect(commands.executeCommand).not.toHaveBeenCalled();
     await diff.openAdjacentDiff(1, target);
     expect(commands.executeCommand.mock.calls.find((args) => args[0] === 'vscode.diff')?.[3]).toContain('b (');
   });
@@ -349,10 +375,20 @@ describe('diff', () => {
     ).toBe(false);
     expect(commands.executeCommand).not.toHaveBeenCalled();
     expect(window.showInformationMessage).toHaveBeenCalledWith('VSReview: サブモジュールの差分は表示できません');
-    expect(
-      await diff.openDiff({ repo: directory, parent: commit.hash, commit: sub, file: { status: 'A', path: 'sub' } }),
-    ).toBe(false);
+    const submodule = {
+      repo: directory,
+      parent: commit.hash,
+      commit: sub,
+      file: { status: 'A' as const, path: 'sub' },
+    };
+    expect(await diff.openDiff(submodule)).toBe(false);
     expect(commands.executeCommand).not.toHaveBeenCalled();
     expect(window.showInformationMessage).toHaveBeenCalledWith('VSReview: サブモジュールの差分は表示できません');
+    window.showInformationMessage.mockClear();
+    const onUnavailable = vi.fn();
+    expect(await diff.openDiff(submodule, undefined, { onUnavailable })).toBe(false);
+    expect(onUnavailable).toHaveBeenCalledExactlyOnceWith('サブモジュールの差分は表示できません');
+    expect(window.showInformationMessage).not.toHaveBeenCalled();
+    expect(commands.executeCommand).not.toHaveBeenCalled();
   });
 });

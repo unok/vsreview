@@ -91,7 +91,7 @@ export class ExplanationView implements vscode.WebviewViewProvider, vscode.Dispo
     private readonly documents: ReviewDocuments,
     private readonly explanations: ReviewExplanations,
     private readonly persistent: boolean,
-    private readonly openDiff: (target: FileTarget) => Promise<void>,
+    private readonly openDiff: (target: FileTarget) => Promise<boolean>,
   ) {}
 
   get current(): ExplanationViewSnapshot | undefined {

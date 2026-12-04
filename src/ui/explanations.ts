@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { forEachConcurrent, PromiseCache, SerialQueue } from '../core/collections';
 import { comparisonKey } from '../core/comparisons';
-import type { CommitTarget } from '../core/documents';
+import type { CommitTarget, FileTarget } from '../core/documents';
 import {
   explanationPrompt,
   explanationRecord,
@@ -24,6 +24,11 @@ import { explanationAgentSetting } from './explanationSettings';
 import type { RepositoryAccess } from './repositories';
 
 const DIFF_CONCURRENCY = 8;
+// 開けるファイルがない比較でも、候補の確認で解説ビューの表示を長く待たせない。
+const MAX_EXPLANATION_DIFF_ATTEMPTS = 10;
+// 比較全体の復元に失敗したときに gh や fetch の待ち時間を繰り返さない。
+// 1 ファイルだけの読み込み失敗なら後続の差分を開けるため、最初の例外では止めない。
+const MAX_EXPLANATION_DIFF_EXCEPTIONS = 2;
 export const NO_CHANGED_FILES = '変更ファイルがありません';
 export const RESET_EXPLANATION_PERMISSIONS_TITLE = 'VSReview: 解説のための差分送信の許可・拒否をリセット';
 
@@ -31,6 +36,10 @@ export interface ReviewExplanationsDependencies {
   access: Pick<RepositoryAccess, 'client'>;
   store: Pick<ExplanationStore, 'has' | 'load' | 'read' | 'write'>;
   permissions: Pick<ExplanationPermissions, 'allowed' | 'denied'>;
+  navigation: {
+    activeDiff(): Promise<CommitTarget | undefined>;
+    openDiff(target: FileTarget, canOpen: () => boolean): Promise<boolean>;
+  };
   run?: typeof runAgent;
   agent?: () => ExplanationAgent;
 }
@@ -51,6 +60,12 @@ export function explanationTargetLabel(target: CommitTarget): string {
     : target.pullRequest
       ? `PR #${target.pullRequest.number}`
       : shortHash(target.commit.hash);
+}
+
+export function explanationSubject(target: CommitTarget): string {
+  const label = explanationTargetLabel(target);
+  // ハッシュや PR 番号とは区切るが、全角の閉じ括弧の後には空白を入れない。
+  return `${label}${label.endsWith('）') ? '' : ' '}の解説`;
 }
 
 function parsedCounts(parsed: ParsedExplanation): string | undefined {
@@ -78,6 +93,7 @@ export class ReviewExplanations implements vscode.Disposable {
   // ツリーとビューが同期的に引けるよう、読み込んだ比較の記録をリポジトリごとに持つ。
   private readonly records = new Map<string, Map<string, ExplanationRecordState>>();
   private disposed = false;
+  private openExplanationSequence = 0;
   private readonly run: typeof runAgent;
   private readonly agent: () => ExplanationAgent;
   constructor(private readonly dependencies: ReviewExplanationsDependencies) {
@@ -209,6 +225,7 @@ export class ReviewExplanations implements vscode.Disposable {
     // 許可の確認中に dispose されても中断として扱えるよう、確認より前に作る。
     const controller = new AbortController();
     this.controllers.add(controller);
+    const subject = explanationSubject(target);
     try {
       const agent = this.agent();
       if (!(await this.dependencies.permissions.allowed(target.repo, agent))) {
@@ -221,22 +238,26 @@ export class ReviewExplanations implements vscode.Disposable {
       if (controller.signal.aborted) {
         return;
       }
-      await vscode.window.withProgress(
+      const { counts, explainedFile } = await vscode.window.withProgress(
         {
           location: vscode.ProgressLocation.Notification,
-          title: `VSReview: ${explanationTargetLabel(target)} の解説を生成しています`,
+          title: `VSReview: ${subject}を生成しています`,
           cancellable: true,
         },
         async (_progress, token) => {
           const cancellation = token.onCancellationRequested(() => controller.abort());
           try {
-            await this.explain(target, files, key, agent, controller.signal);
+            return await this.explain(target, files, key, agent, controller.signal);
           } finally {
             cancellation.dispose();
           }
         },
       );
       this.failures.get(target.repo)?.delete(key);
+      if (!this.disposed) {
+        const message = `${subject}を保存しました`;
+        showInfo(counts ? `${message}（${counts}）` : message, this.openExplanation(target, files, explainedFile));
+      }
     } catch (error) {
       if (controller.signal.aborted || (error instanceof AgentCliError && error.failure === 'aborted')) {
         if (!this.disposed) {
@@ -245,12 +266,72 @@ export class ReviewExplanations implements vscode.Disposable {
         return;
       }
       const failures = this.failures.get(target.repo) ?? new Map<string, string>();
-      failures.set(key, errorMessage(error));
+      const message = errorMessage(error);
+      failures.set(key, message);
       this.failures.set(target.repo, failures);
-      showError(error);
+      showError(`${subject}を生成できませんでした: ${message}`, this.openExplanation(target, files));
     } finally {
       this.controllers.delete(controller);
     }
+  }
+  private openExplanation(target: CommitTarget, files: readonly ChangedFile[], explainedFile?: ChangedFile) {
+    const { navigation } = this.dependencies;
+    return {
+      label: '解説ビューを開く',
+      run: async () => {
+        if (this.disposed) {
+          return;
+        }
+        const sequence = ++this.openExplanationSequence;
+        const canOpen = () => !this.disposed && sequence === this.openExplanationSequence;
+        let active: CommitTarget | undefined;
+        let firstFailure: { error: unknown } | undefined;
+        try {
+          active = await navigation.activeDiff();
+        } catch (error) {
+          firstFailure = { error };
+        }
+        if (!active || comparisonKey(active) !== comparisonKey(target)) {
+          const candidates = explainedFile ? [explainedFile, ...files] : files;
+          const attempted = new Set<string>();
+          let exceptionCount = 0;
+          for (const file of candidates) {
+            if (!canOpen() || attempted.size === MAX_EXPLANATION_DIFF_ATTEMPTS) {
+              break;
+            }
+            if (attempted.has(file.path)) {
+              continue;
+            }
+            attempted.add(file.path);
+            try {
+              if (await navigation.openDiff({ ...target, file }, canOpen)) {
+                firstFailure = undefined;
+                break;
+              }
+            } catch (error) {
+              firstFailure ??= { error };
+              exceptionCount += 1;
+              if (exceptionCount === MAX_EXPLANATION_DIFF_EXCEPTIONS) {
+                break;
+              }
+            }
+          }
+        }
+        if (!canOpen()) {
+          return;
+        }
+        if (firstFailure) {
+          showError(firstFailure.error);
+        }
+        try {
+          await vscode.commands.executeCommand('vsreview.explanation.focus');
+        } catch (error) {
+          if (canOpen()) {
+            showError(error);
+          }
+        }
+      },
+    };
   }
   private async explain(
     target: CommitTarget,
@@ -258,7 +339,7 @@ export class ReviewExplanations implements vscode.Disposable {
     key: string,
     agent: ExplanationAgent,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<{ counts: string | undefined; explainedFile: ChangedFile | undefined }> {
     const git = this.dependencies.access.client(target.repo);
     const sources: ExplanationSource[] = new Array<ExplanationSource>(files.length);
     await forEachConcurrent(
@@ -288,13 +369,12 @@ export class ReviewExplanations implements vscode.Disposable {
     if (plan.requests.length && !parsed.markdown.size) {
       throw new Error(`解説が 1 件も得られませんでした${counts ? `（${counts}）` : ''}`);
     }
-    await this.dependencies.store.write(
-      target.repo,
-      explanationRecord(plan, parsed, { comparison: key, agent, generatedAt: new Date().toISOString() }),
-    );
+    const record = explanationRecord(plan, parsed, { comparison: key, agent, generatedAt: new Date().toISOString() });
+    await this.dependencies.store.write(target.repo, record);
     // 件数の上限で消えた比較もあるので、そのリポジトリの記録を読み直す。
     this.records.delete(target.repo);
-    showStatus(counts ? `解説を保存しました（${counts}）` : '解説を保存しました');
+    const explainedPath = record.files.find((file) => 'markdown' in file)?.path;
+    return { counts, explainedFile: files.find(({ path }) => path === explainedPath) };
   }
   private async source(
     git: GitClient,

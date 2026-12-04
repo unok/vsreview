@@ -3,24 +3,26 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { describe, expect, it, vi, type Mock } from 'vitest';
 import { comparisonKey } from '../src/core/comparisons';
-import type { CommitTarget } from '../src/core/documents';
-import { ExplanationOutputError, type StoredExplanation } from '../src/core/explanations';
+import type { CommitTarget, FileTarget } from '../src/core/documents';
+import type { StoredExplanation } from '../src/core/explanations';
 import { AgentCliError, type runAgent } from '../src/git/agentCli';
 import { ExplanationStore } from '../src/git/explanationStore';
 import { GitClient, GitError, runGit } from '../src/git/client';
 import { isBinaryPatch } from '../src/core/diff';
 import type { ExplanationAgent } from '../src/core/explanations';
-import { shortHash } from '../src/core/presentation';
+import { ReviewExplanations, explanationTargetLabel } from '../src/ui/explanations';
 import {
-  NO_CHANGED_FILES,
-  RESET_EXPLANATION_PERMISSIONS_TITLE,
-  ReviewExplanations,
-  explanationTargetLabel,
-} from '../src/ui/explanations';
-import { accessFor, deferred, gitProcesses, repository, temporaryDirectory, workspaceFolder } from './fixtures';
+  accessFor,
+  deferred,
+  gitProcesses,
+  repository,
+  temporaryDirectory,
+  waitFor,
+  workspaceFolder,
+} from './fixtures';
 import { hashId, repositoryId } from '../src/git/repositoryId';
 import { commitAll, gitAsAuthor } from './gitFixtures';
-import { progressCancelled, window } from './vscodeMock';
+import { commands, progressCancelled, window } from './vscodeMock';
 
 type Run = typeof runAgent;
 // 実物の CLI を呼ばず、プロンプトの ID ごとに解説を返す。
@@ -70,14 +72,17 @@ async function service(
     denied: vi.fn(() => Promise.resolve(options.denied ?? false)),
   };
   const run = options.run ?? answering();
+  const activeDiff = vi.fn<() => Promise<CommitTarget | undefined>>(() => Promise.resolve(undefined));
+  const openDiff = vi.fn<(target: FileTarget, canOpen: () => boolean) => Promise<boolean>>(() => Promise.resolve(true));
   const explanations = new ReviewExplanations({
     access: fixture.access,
     store,
     permissions,
+    navigation: { activeDiff, openDiff },
     run,
     ...(options.agent ? { agent: options.agent } : {}),
   });
-  return { ...fixture, store, write, permissions, run, explanations };
+  return { ...fixture, store, write, permissions, run, explanations, activeDiff, openDiff };
 }
 async function saved(store: ExplanationStore, target: CommitTarget): Promise<StoredExplanation | undefined> {
   const read = await store.read(target.repo, comparisonKey(target));
@@ -85,6 +90,308 @@ async function saved(store: ExplanationStore, target: CommitTarget): Promise<Sto
 }
 
 describe('ReviewExplanations', () => {
+  it.each([
+    ['選択', '解説ビューを開く', false, false],
+    ['閉じる', undefined, false, false],
+    ['破棄後に選択', '解説ビューを開く', true, false],
+    ['ビューを開けない', '解説ビューを開く', false, true],
+  ] as const)('成功通知を出した後で%s', async (_, action, dispose, focusFails) => {
+    const { explanations, target, files, store, activeDiff, openDiff } = await service();
+    const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+    activeDiff.mockResolvedValue(pr);
+    const response = deferred<string | undefined>();
+    window.showInformationMessage.mockReturnValueOnce(response.promise);
+    if (focusFails) {
+      commands.executeCommand.mockRejectedValueOnce(new Error('ビューを開けません'));
+    }
+
+    await explanations.generate(pr, files);
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: PR #12 の解説を保存しました',
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+    expect(openDiff).not.toHaveBeenCalled();
+    expect(explanations.isGenerating(pr)).toBe(false);
+    expect(await saved(store, pr)).toBeDefined();
+
+    if (dispose) {
+      explanations.dispose();
+    }
+    response.resolve(action);
+    if (action && !dispose) {
+      await waitFor(() =>
+        expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'),
+      );
+    } else {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(commands.executeCommand).not.toHaveBeenCalled();
+    }
+    expect(openDiff).not.toHaveBeenCalled();
+    if (focusFails) {
+      await waitFor(() =>
+        expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: ビューを開けません'),
+      );
+    } else {
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+    }
+    expect(explanations.failure(pr)).toBeUndefined();
+  });
+
+  it('古い成功通知でも、解説のある最初の差分を開き終えてからビューを開く', async () => {
+    const { explanations, target, files, activeDiff, openDiff } = await service();
+    const next = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+    const response = deferred<string | undefined>();
+    const diff = deferred<boolean>();
+    window.showInformationMessage.mockReturnValueOnce(response.promise);
+    openDiff.mockReturnValueOnce(diff.promise);
+    await explanations.generate(target, files);
+    await explanations.generate(next, files);
+    activeDiff.mockResolvedValue(next);
+    response.resolve('解説ビューを開く');
+    const firstExplained = files.find(({ path }) => path === 'changed.ts')!;
+    await waitFor(() =>
+      expect(openDiff).toHaveBeenCalledExactlyOnceWith({ ...target, file: firstExplained }, expect.any(Function)),
+    );
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+    diff.resolve(true);
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+  });
+
+  it('候補を一つも開けなくても、エラー通知を出さず解説ビューを開く', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    const unavailable = files.find(({ path }) => path === 'assets/image.bin')!;
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    openDiff.mockResolvedValueOnce(false);
+    await explanations.generate(target, [unavailable]);
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff).toHaveBeenCalledExactlyOnceWith({ ...target, file: unavailable }, expect.any(Function));
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
+    expect(explanations.failure(target)).toBeUndefined();
+  });
+
+  it('本文のある最初の候補を優先し、開けなければ重複を飛ばして変更一覧の順に試す', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    openDiff.mockResolvedValueOnce(false).mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(target, files);
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff.mock.calls.map(([candidate]) => candidate.file.path)).toEqual([
+      'changed.ts',
+      'assets/image.bin',
+      'gone.ts',
+    ]);
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  it('差分の候補が11件以上あっても10件で打ち切り、解説ビューを開く', async () => {
+    const { explanations, target, openDiff } = await service({
+      allowed: () => Promise.reject(new Error('許可を保存できません')),
+    });
+    const files = Array.from({ length: 11 }, (_, index) => ({ path: `file-${index + 1}.ts`, status: 'A' as const }));
+    openDiff.mockResolvedValue(false);
+    window.showErrorMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(target, files);
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff.mock.calls.map(([candidate]) => candidate.file)).toEqual(files.slice(0, 10));
+    expect(window.showErrorMessage).toHaveBeenCalledOnce();
+  });
+
+  it('唯一の候補が例外で開けなければボタンなしで一度通知し、解説ビューにはフォーカスする', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    openDiff.mockRejectedValueOnce(new Error('差分を開けません'));
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(target, [files[0]!]);
+    await waitFor(() => expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 差分を開けません'));
+    expect(openDiff).toHaveBeenCalledOnce();
+    expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus');
+  });
+
+  it('最初の候補が例外でも次を開ければ、エラーを通知せず解説ビューにフォーカスする', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    openDiff.mockRejectedValueOnce(new Error('最初の候補を開けません'));
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(
+      target,
+      files.filter(({ path }) => path === 'changed.ts' || path === 'gone.ts'),
+    );
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff.mock.calls.map(([candidate]) => candidate.file.path)).toEqual(['changed.ts', 'gone.ts']);
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  it('すべての候補が例外なら2件で打ち切り、最初の例外だけを通知して解説ビューにフォーカスする', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    openDiff
+      .mockRejectedValueOnce(new Error('最初の候補を開けません'))
+      .mockRejectedValue(new Error('次の候補を開けません'));
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(target, files.slice(0, 3));
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff.mock.calls.map(([candidate]) => candidate.file.path)).toEqual(['changed.ts', 'assets/image.bin']);
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 最初の候補を開けません');
+  });
+
+  it('例外の間に false が返っても数えず、2回目の例外で残りの候補を試さずにフォーカスする', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    openDiff
+      .mockRejectedValueOnce(new Error('最初の候補を開けません'))
+      .mockResolvedValueOnce(false)
+      .mockRejectedValueOnce(new Error('最後に試した候補を開けません'));
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(target, files.slice(0, 4));
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff.mock.calls.map(([candidate]) => candidate.file.path)).toEqual([
+      'changed.ts',
+      'assets/image.bin',
+      'gone.ts',
+    ]);
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 最初の候補を開けません');
+  });
+
+  it.each([
+    [true, undefined],
+    [false, 'VSReview: アクティブな差分を取得できません'],
+  ] as const)(
+    'アクティブな差分の取得が例外でも候補を試して解説ビューにフォーカスする（差分を開いたか %s）',
+    async (opened, message) => {
+      const { explanations, target, files, activeDiff, openDiff } = await service();
+      activeDiff.mockRejectedValueOnce(new Error('アクティブな差分を取得できません'));
+      openDiff.mockResolvedValue(opened);
+      window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+      await explanations.generate(target, files.slice(0, 2));
+      await waitFor(() =>
+        expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'),
+      );
+      expect(openDiff.mock.calls.map(([candidate]) => candidate.file.path)).toEqual(
+        opened ? ['changed.ts'] : ['changed.ts', 'assets/image.bin'],
+      );
+      if (message) {
+        expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(message);
+      } else {
+        expect(window.showErrorMessage).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('別の通知を押した後は準備中だった差分とその次の候補を表示せず、新しい通知だけでビューを開く', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+    const first = deferred<string | undefined>();
+    const second = deferred<string | undefined>();
+    const preparing = deferred<boolean>();
+    window.showInformationMessage.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    openDiff.mockReturnValueOnce(preparing.promise);
+    await explanations.generate(target, files);
+    await explanations.generate(pr, files);
+    first.resolve('解説ビューを開く');
+    await waitFor(() => expect(openDiff).toHaveBeenCalledOnce());
+    const [, canOpenFirst] = openDiff.mock.calls[0]!;
+    expect(canOpenFirst()).toBe(true);
+    second.resolve('解説ビューを開く');
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(canOpenFirst()).toBe(false);
+    preparing.resolve(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(openDiff.mock.calls.map(([candidate]) => candidate.pullRequest?.number)).toEqual([undefined, 12]);
+    expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus');
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  it('ビューを開くコマンドの応答待ちに破棄したら、その失敗を通知しない', async () => {
+    const { explanations, target, files } = await service();
+    const focus = deferred<unknown>();
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    commands.executeCommand.mockReturnValueOnce(focus.promise);
+    await explanations.generate(target, files);
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    explanations.dispose();
+    focus.reject(new Error('ビューを開けません'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
+  });
+
+  it('差分を開く準備中に破棄したら、差分とビューの表示を止める', async () => {
+    const { explanations, target, files, openDiff } = await service();
+    const prepared = deferred<boolean>();
+    openDiff.mockReturnValueOnce(prepared.promise);
+    window.showInformationMessage.mockResolvedValueOnce('解説ビューを開く');
+    await explanations.generate(target, files);
+    await waitFor(() => expect(openDiff).toHaveBeenCalledOnce());
+    const [, canOpen] = openDiff.mock.calls[0]!;
+    expect(canOpen()).toBe(true);
+    explanations.dispose();
+    expect(canOpen()).toBe(false);
+    prepared.resolve(false);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(openDiff).toHaveBeenCalledOnce();
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+  });
+
+  it.each(['キャンセル', 'dispose'] as const)(
+    '保存開始後に %s しても保存し、終了通知は破棄時だけ抑える',
+    async (how) => {
+      const { explanations, target, files, store, write } = await service();
+      const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+      const stored = deferred<void>();
+      write.mockImplementationOnce(async (...args) => {
+        await ExplanationStore.prototype.write.call(store, ...args);
+        await stored.promise;
+      });
+      const pending = explanations.generate(pr, files);
+      await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+      if (how === 'dispose') {
+        explanations.dispose();
+      } else {
+        progressCancelled.fire();
+      }
+      stored.resolve();
+      await pending;
+      expect(await saved(store, pr)).toBeDefined();
+      if (how === 'dispose') {
+        expect(window.showInformationMessage).not.toHaveBeenCalled();
+      } else {
+        expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+          'VSReview: PR #12 の解説を保存しました',
+          '解説ビューを開く',
+        );
+      }
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+      expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['成功', '失敗'] as const)('生成%sの通知 API が拒否しても生成結果は変わらない', async (result) => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const run = answering();
+    const response = deferred<string | undefined>();
+    if (result === '失敗') {
+      run.mockRejectedValueOnce(new Error('生成に失敗しました'));
+      window.showErrorMessage.mockReturnValueOnce(response.promise);
+    } else {
+      window.showInformationMessage.mockReturnValueOnce(response.promise);
+    }
+    const { explanations, target, files, store } = await service({ run });
+    await explanations.generate(target, files);
+    response.reject(new Error('通知を表示できません'));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith('VSReview: 通知の処理に失敗しました', '通知を表示できません');
+    if (result === '失敗') {
+      expect(explanations.failure(target)).toBe('生成に失敗しました');
+      expect(await saved(store, target)).toBeUndefined();
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+        `VSReview: ${target.commit.hash.slice(0, 8)} の解説を生成できませんでした: 生成に失敗しました`,
+        '解説ビューを開く',
+      );
+    } else {
+      expect(explanations.failure(target)).toBeUndefined();
+      expect(await saved(store, target)).toBeDefined();
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+    }
+  });
+
   it('変更・リネーム・削除の diff を送り、バイナリとサブモジュールは理由付きで外して保存する', async () => {
     const { explanations, target, files, run, store } = await service();
     await explanations.generate(target, files);
@@ -109,7 +416,11 @@ describe('ReviewExplanations', () => {
       ]),
     );
     expect(record?.files).toHaveLength(files.length);
-    expect(window.setStatusBarMessage).toHaveBeenCalledWith('VSReview: 解説を保存しました', 5000);
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${target.commit.hash.slice(0, 8)} の解説を保存しました`,
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
     expect(explanations.failure(target)).toBeUndefined();
   });
 
@@ -172,7 +483,7 @@ describe('ReviewExplanations', () => {
     expect(explanations.failure(target)).toBe(error.message);
   });
 
-  it('捨てた ID・欠けた ID・不正な解説の件数をステータスに出す', async () => {
+  it('捨てた ID・欠けた ID・不正な解説の件数をステージ済みの成功通知に出す', async () => {
     const run = vi.fn<Run>(() =>
       Promise.resolve(
         JSON.stringify({
@@ -185,56 +496,107 @@ describe('ReviewExplanations', () => {
       ),
     );
     const { explanations, target, files, store } = await service({ run });
-    await explanations.generate(target, files);
-    expect(window.setStatusBarMessage).toHaveBeenCalledWith(
-      'VSReview: 解説を保存しました（依頼していない 1 件を捨てました、1 件は出力に含まれませんでした、1 件は出力が不正でした）',
-      5000,
+    const staged: CommitTarget = { ...target, uncommitted: { kind: 'staged', createdAt: '' } };
+    await explanations.generate(staged, files);
+    expect(window.withProgress).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ title: 'VSReview: 未コミットの変更（ステージ済み）の解説を生成しています' }),
+      expect.any(Function),
     );
-    expect((await saved(store, target))?.files.filter((file) => 'skipped' in file).map((file) => file.skipped)).toEqual(
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: 未コミットの変更（ステージ済み）の解説を保存しました（依頼していない 1 件を捨てました、1 件は出力に含まれませんでした、1 件は出力が不正でした）',
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+    expect((await saved(store, staged))?.files.filter((file) => 'skipped' in file).map((file) => file.skipped)).toEqual(
       expect.arrayContaining(['invalid', 'missing']),
     );
+  });
+
+  it('PR の出力が 1 件欠けたときは内訳を一つだけ出す', async () => {
+    const run = vi.fn<Run>(() => Promise.resolve('{"files":[{"id":"F1","markdown":"解説"}]}'));
+    const { explanations, target, files } = await service({ run });
+    const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+    await explanations.generate(
+      pr,
+      files.filter(({ path }) => path === 'changed.ts' || path === 'gone.ts'),
+    );
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: PR #12 の解説を保存しました（1 件は出力に含まれませんでした）',
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
   });
 
   it('変更 0 件なら CLI を起動せず、許可も確かめずに通知する', async () => {
     const { explanations, target, run, write, permissions } = await service();
     await explanations.generate(target, []);
-    expect(window.showInformationMessage).toHaveBeenCalledWith(`VSReview: ${NO_CHANGED_FILES}`);
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 変更ファイルがありません');
     expect(run).not.toHaveBeenCalled();
     expect(permissions.allowed).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
   });
 
   it('送れるファイルがなければ CLI を起動せず、省略理由だけを保存する', async () => {
     const { explanations, target, files, run, store } = await service();
+    const unstaged: CommitTarget = { ...target, uncommitted: { kind: 'unstaged', createdAt: '' } };
     await explanations.generate(
-      target,
+      unstaged,
       files.filter((file) => file.path === 'assets/image.bin' || file.path === 'sub'),
     );
     expect(run).not.toHaveBeenCalled();
-    expect((await saved(store, target))?.files).toEqual([
+    expect((await saved(store, unstaged))?.files).toEqual([
       { status: 'A', path: 'assets/image.bin', skipped: 'binary' },
       { status: 'A', path: 'sub', skipped: 'submodule' },
     ]);
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: 未コミットの変更（未ステージ）の解説を保存しました',
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['CLI がない', new AgentCliError('spawn', 'PATH に claude 実行ファイルが見つかりません')],
-    ['非ゼロ終了', new AgentCliError('exit', 'claude が終了コード 1 で失敗しました: Not logged in')],
-    ['タイムアウト', new AgentCliError('timeout', 'claude の応答が時間内に終わりませんでした')],
-  ])('%s は何も保存せず通知し、失敗を記録する', async (_, error) => {
-    const { explanations, target, files, write } = await service({ run: vi.fn<Run>(() => Promise.reject(error)) });
-    await explanations.generate(target, files);
+    [
+      'CLI がない',
+      new AgentCliError('spawn', 'PATH に claude 実行ファイルが見つかりません'),
+      'VSReview: PR #12 の解説を生成できませんでした: PATH に claude 実行ファイルが見つかりません',
+    ],
+    [
+      '非ゼロ終了',
+      new AgentCliError('exit', 'claude が終了コード 1 で失敗しました: Not logged in'),
+      'VSReview: PR #12 の解説を生成できませんでした: claude が終了コード 1 で失敗しました: Not logged in',
+    ],
+    [
+      'タイムアウト',
+      new AgentCliError('timeout', 'claude の応答が時間内に終わりませんでした'),
+      'VSReview: PR #12 の解説を生成できませんでした: claude の応答が時間内に終わりませんでした',
+    ],
+  ] as const)('%s は何も保存せず通知し、選択時にビューを開く', async (_, error, message) => {
+    const response = deferred<string | undefined>();
+    window.showErrorMessage.mockReturnValueOnce(response.promise);
+    const { explanations, target, files, write, openDiff } = await service({
+      run: vi.fn<Run>(() => Promise.reject(error)),
+    });
+    const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+    await explanations.generate(pr, files);
     expect(write).not.toHaveBeenCalled();
-    expect(window.showErrorMessage).toHaveBeenCalledWith(`VSReview: ${error.message}`);
-    expect(explanations.failure(target)).toBe(error.message);
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(message, '解説ビューを開く');
+    expect(explanations.failure(pr)).toBe(error.message);
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+    response.resolve('解説ビューを開く');
+    await waitFor(() => expect(commands.executeCommand).toHaveBeenCalledExactlyOnceWith('vsreview.explanation.focus'));
+    expect(openDiff).toHaveBeenCalledExactlyOnceWith({ ...pr, file: files[0] }, expect.any(Function));
   });
 
   it('出力が不正なら何も保存せず通知する', async () => {
     const { explanations, target, files, write } = await service({ run: vi.fn<Run>(() => Promise.resolve('Sorry')) });
     await explanations.generate(target, files);
     expect(write).not.toHaveBeenCalled();
-    expect(window.showErrorMessage).toHaveBeenCalledWith(
-      `VSReview: ${new ExplanationOutputError('JSON として読めません').message}`,
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${target.commit.hash.slice(0, 8)} の解説を生成できませんでした: 解説の出力が不正です: JSON として読めません`,
+      '解説ビューを開く',
     );
   });
 
@@ -242,22 +604,34 @@ describe('ReviewExplanations', () => {
     const run = answering(() => '古い解説');
     const { explanations, target, files, store } = await service({ run });
     await explanations.generate(target, files);
+    window.showInformationMessage.mockClear();
     run.mockRejectedValueOnce(new AgentCliError('exit', 'claude が終了コード 1 で失敗しました'));
     await explanations.generate(target, files);
     expect(JSON.stringify(await saved(store, target))).toContain('古い解説');
     expect(explanations.failure(target)).toBe('claude が終了コード 1 で失敗しました');
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${target.commit.hash.slice(0, 8)} の解説を生成できませんでした: claude が終了コード 1 で失敗しました`,
+      '解説ビューを開く',
+    );
     run.mockImplementation(answering(() => '新しい解説'));
     await explanations.generate(target, files);
     const record = JSON.stringify(await saved(store, target));
     expect(record).toContain('新しい解説');
     expect(record).not.toContain('古い解説');
     expect(explanations.failure(target)).toBeUndefined();
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${target.commit.hash.slice(0, 8)} の解説を保存しました`,
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
   });
 
   it('同じ比較の生成中に再実行されたら同じ生成を共有し、生成中の状態と変更を通知する', async () => {
     const output = deferred<string>();
     const run = vi.fn<Run>(() => output.promise);
-    const { explanations, target, files, write, store } = await service({ run });
+    const { explanations, target, files, write, store, openDiff } = await service({ run });
+    const response = deferred<string | undefined>();
+    window.showInformationMessage.mockReturnValueOnce(response.promise);
     const changed = vi.fn();
     explanations.onDidChange(changed);
     const first = explanations.generate(target, files);
@@ -271,6 +645,15 @@ describe('ReviewExplanations', () => {
     expect((await saved(store, target))?.files).toHaveLength(files.length);
     expect(explanations.isGenerating(target)).toBe(false);
     expect(changed).toHaveBeenCalled();
+    expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${target.commit.hash.slice(0, 8)} の解説を保存しました`,
+      '解説ビューを開く',
+    );
+    response.resolve(undefined);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(commands.executeCommand).not.toHaveBeenCalled();
+    expect(openDiff).not.toHaveBeenCalled();
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
   });
 
   it('別の比較の生成は順番に実行する', async () => {
@@ -320,6 +703,7 @@ describe('ReviewExplanations', () => {
     await pending;
     expect(run.mock.calls[0]![2]?.signal?.aborted).toBe(true);
     expect(write).not.toHaveBeenCalled();
+    expect(window.showInformationMessage).not.toHaveBeenCalled();
     expect(window.showErrorMessage).not.toHaveBeenCalled();
     expect(explanations.failure(target)).toBeUndefined();
     if (how === 'キャンセル') {
@@ -382,12 +766,13 @@ describe('ReviewExplanations', () => {
       expect(permissions.denied).toHaveBeenCalledWith(target.repo, 'claude');
       if (denied) {
         expect(window.showInformationMessage).toHaveBeenCalledExactlyOnceWith(
-          `VSReview: claude への差分の送信を拒否しています。「${RESET_EXPLANATION_PERMISSIONS_TITLE}」で選び直せます`,
+          'VSReview: claude への差分の送信を拒否しています。「VSReview: 解説のための差分送信の許可・拒否をリセット」で選び直せます',
         );
       } else {
         expect(window.showInformationMessage).not.toHaveBeenCalled();
       }
-      expect(RESET_EXPLANATION_PERMISSIONS_TITLE).toBe('VSReview: 解説のための差分送信の許可・拒否をリセット');
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+      expect(window.setStatusBarMessage).not.toHaveBeenCalled();
       expect(run).not.toHaveBeenCalled();
       expect(write).not.toHaveBeenCalled();
     },
@@ -423,29 +808,43 @@ describe('ReviewExplanations', () => {
     });
     await explanations.generate(target, files);
     expect(run).not.toHaveBeenCalled();
-    expect(window.showErrorMessage).toHaveBeenCalledWith('VSReview: 許可を保存できません');
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${target.commit.hash.slice(0, 8)} の解説を生成できませんでした: 許可を保存できません`,
+      '解説ビューを開く',
+    );
     expect(explanations.failure(target)).toBe('許可を保存できません');
   });
 
   it.each([
-    ['差分の取得', 'patch', 'patch に失敗'],
-    ['サブモジュールの判定', 'isSubmoduleChange', 'ls-tree に失敗'],
-  ] as const)('%s が失敗したら CLI を起動せず、通知して失敗を記録する', async (_, method, message) => {
+    ['差分の取得', 'patch', 'patch に失敗', 'VSReview: PR #12 の解説を生成できませんでした: patch に失敗'],
+    [
+      'サブモジュールの判定',
+      'isSubmoduleChange',
+      'ls-tree に失敗',
+      'VSReview: PR #12 の解説を生成できませんでした: ls-tree に失敗',
+    ],
+  ] as const)('%s が失敗したら CLI を起動せず、通知して失敗を記録する', async (_, method, message, notification) => {
     const { explanations, target, files, run, write } = await service();
+    const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
     vi.spyOn(GitClient.prototype, method).mockRejectedValue(new Error(message));
-    await explanations.generate(target, files);
+    await explanations.generate(pr, files);
     expect(run).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
-    expect(window.showErrorMessage).toHaveBeenCalledWith(`VSReview: ${message}`);
-    expect(explanations.failure(target)).toBe(message);
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(notification, '解説ビューを開く');
+    expect(explanations.failure(pr)).toBe(message);
   });
 
   it('保存が失敗したら通知して失敗を記録する', async () => {
     const { explanations, target, files, write } = await service();
+    const unstaged: CommitTarget = { ...target, uncommitted: { kind: 'unstaged', createdAt: '' } };
     write.mockRejectedValueOnce(new Error('保存できません'));
-    await explanations.generate(target, files);
-    expect(window.showErrorMessage).toHaveBeenCalledWith('VSReview: 保存できません');
-    expect(explanations.failure(target)).toBe('保存できません');
+    await explanations.generate(unstaged, files);
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: 未コミットの変更（未ステージ）の解説を生成できませんでした: 保存できません',
+      '解説ビューを開く',
+    );
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+    expect(explanations.failure(unstaged)).toBe('保存できません');
   });
 
   it('差分の収集中に取り消されたら、以後の差分を取得せず、CLI を起動せず保存しない', async () => {
@@ -477,34 +876,44 @@ describe('ReviewExplanations', () => {
   });
 
   it.each([
-    ['空の出力', '{"files":[]}', '（3 件は出力に含まれませんでした）'],
+    [
+      '空の出力',
+      '{"files":[]}',
+      '解説が 1 件も得られませんでした（3 件は出力に含まれませんでした）',
+      'VSReview: PR #12 の解説を生成できませんでした: 解説が 1 件も得られませんでした（3 件は出力に含まれませんでした）',
+    ],
     [
       '全件不正の出力',
       JSON.stringify({ files: ['F1', 'F2', 'F3'].map((id) => ({ id, markdown: ' ' })) }),
-      '（3 件は出力が不正でした）',
+      '解説が 1 件も得られませんでした（3 件は出力が不正でした）',
+      'VSReview: PR #12 の解説を生成できませんでした: 解説が 1 件も得られませんでした（3 件は出力が不正でした）',
     ],
-  ])('有効な解説が 1 件もない %s は失敗とし、初回は保存せず、再生成では既存を残す', async (_, output, counts) => {
-    const run = answering(() => '既存の解説');
-    const { explanations, target, files, store, write } = await service({
-      run: vi.fn<Run>(() => Promise.resolve(output)),
-    });
-    await explanations.generate(target, files);
-    expect(write).not.toHaveBeenCalled();
-    const message = `解説が 1 件も得られませんでした${counts}`;
-    expect(window.showErrorMessage).toHaveBeenCalledWith(`VSReview: ${message}`);
-    expect(explanations.failure(target)).toBe(message);
-    const regenerate = new ReviewExplanations({
-      access: { client: (repo) => new GitClient(repo) },
-      store,
-      permissions: { allowed: () => Promise.resolve(true), denied: () => Promise.resolve(false) },
-      run,
-    });
-    await regenerate.generate(target, files);
-    run.mockResolvedValue(output);
-    await regenerate.generate(target, files);
-    expect(JSON.stringify(await saved(store, target))).toContain('既存の解説');
-    expect(regenerate.failure(target)).toBe(message);
-  });
+  ])(
+    '有効な解説が 1 件もない %s は失敗とし、初回は保存せず、再生成では既存を残す',
+    async (_, output, message, notification) => {
+      const run = answering(() => '既存の解説');
+      const { explanations, target, files, store, write, activeDiff, openDiff } = await service({
+        run: vi.fn<Run>(() => Promise.resolve(output)),
+      });
+      const pr = { ...target, pullRequest: { number: 12, headRefOid: target.commit.hash, mergeBase: target.parent } };
+      await explanations.generate(pr, files);
+      expect(write).not.toHaveBeenCalled();
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(notification, '解説ビューを開く');
+      expect(explanations.failure(pr)).toBe(message);
+      const regenerate = new ReviewExplanations({
+        access: { client: (repo) => new GitClient(repo) },
+        store,
+        permissions: { allowed: () => Promise.resolve(true), denied: () => Promise.resolve(false) },
+        navigation: { activeDiff, openDiff },
+        run,
+      });
+      await regenerate.generate(pr, files);
+      run.mockResolvedValue(output);
+      await regenerate.generate(pr, files);
+      expect(JSON.stringify(await saved(store, pr))).toContain('既存の解説');
+      expect(regenerate.failure(pr)).toBe(message);
+    },
+  );
 
   it('変更の通知の中で同じ比較の生成を呼んでも、通知を繰り返さない', async () => {
     const { explanations, target, files, run } = await service();
@@ -555,7 +964,7 @@ describe('ReviewExplanations', () => {
     await explanations.generate(target, files);
     expect(window.withProgress).toHaveBeenCalledWith(
       expect.objectContaining({
-        title: `VSReview: ${shortHash(target.commit.hash)} の解説を生成しています`,
+        title: `VSReview: ${target.commit.hash.slice(0, 8)} の解説を生成しています`,
         cancellable: true,
       }),
       expect.any(Function),
@@ -641,6 +1050,7 @@ describe('ReviewExplanations', () => {
       access: fixture.access,
       store,
       permissions: { allowed: () => Promise.resolve(true), denied: () => Promise.resolve(false) },
+      navigation: { activeDiff: vi.fn(), openDiff: vi.fn() },
       run: answering(),
     });
     await explanations.generate(fixture.target, fixture.files);

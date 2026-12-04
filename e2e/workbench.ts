@@ -109,6 +109,7 @@ export async function clickWorkbenchElement(
   locateExpression: string,
   button: 'left' | 'right' = 'left',
   webviewSelector?: string,
+  beforeClick?: () => Promise<void>,
 ): Promise<void> {
   await withWorkbench(async (request) => {
     let offset = { x: 0, y: 0 };
@@ -185,6 +186,7 @@ export async function clickWorkbenchElement(
     }
     const { x, y } = result.value;
     const point = { x: x + offset.x, y: y + offset.y };
+    await beforeClick?.();
     await request('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button, clickCount: 1 });
     await request('Input.dispatchMouseEvent', {
       type: 'mouseReleased',

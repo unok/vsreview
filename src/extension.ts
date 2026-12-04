@@ -30,6 +30,7 @@ import { ExplanationPermissions } from './ui/explanationPermissions';
 import { ReviewExplanations } from './ui/explanations';
 import { ExplanationCommands, registerExplanationCommands } from './ui/explanationCommands';
 import { ExplanationView, registerExplanationViewCommands, type ExplanationViewSnapshot } from './ui/explanationView';
+import { activeDiffRef } from './ui/reviewTargets';
 export interface ReviewApi {
   commentsTree: CommentsTree;
   commitsTree: CommitsTree;
@@ -76,10 +77,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
   const explanationPermissions = new ExplanationPermissions(context.workspaceState);
   // 保存領域がない場合はメモリだけで持つ。
   const store = new ExplanationStore(context.storageUri?.scheme === 'file' ? context.storageUri.fsPath : undefined);
+  const diff = new ReviewDiff(documents, access, changedFiles, source, pullRequestReviews, archives);
+  const openDiff = diff.openDiff.bind(diff);
   const explanations = new ReviewExplanations({
     access,
     store,
     permissions: explanationPermissions,
+    navigation: {
+      activeDiff: async () => activeDiffRef(await documents.openDiffs()),
+      openDiff: (target, canOpen) => openDiff(target, undefined, { canOpen, onUnavailable: () => {} }),
+    },
   });
   const explained = (target: CommitTarget, path: string): boolean => explanations.explained(target, path);
   const commitsTree = new CommitsTree(() => comments.all, access, changedFiles, captureUncommittedChanges, explained);
@@ -91,10 +98,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
   });
   const rewritten = new RewrittenComments(() => rewrittenTargets(comments.all, documents), access, pullRequestReviews);
   const commentsTree = new CommentsTree(() => comments.all, rewritten);
-  const diff = new ReviewDiff(documents, access, changedFiles, source, pullRequestReviews, archives);
-  const explanationView = new ExplanationView(documents, explanations, store.persistent, async (target) => {
-    await diff.openDiff(target);
-  });
+  const explanationView = new ExplanationView(documents, explanations, store.persistent, openDiff);
   const filesTree = FilesTree.register(documents, access, snapshots, archives);
   const autoRefresh = new AutoRefresh(access, commitsTree, rewritten, documents);
   const app = {

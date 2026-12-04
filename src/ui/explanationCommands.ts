@@ -7,7 +7,7 @@ import { isCommit } from '../core/gitParsing';
 import { isRecord } from '../core/validation';
 import { confirmClear, registerCommand } from './common';
 import type { ExplanationPermissions } from './explanationPermissions';
-import { explanationTargetLabel, type ReviewExplanations } from './explanations';
+import { explanationSubject, type ReviewExplanations } from './explanations';
 import { isPullRequestNode } from './pullRequestCommands';
 import type { PullRequestsTree } from './pullRequests';
 import type { ChangedFiles, RepositoryAccess } from './repositories';
@@ -55,7 +55,7 @@ export class ExplanationCommands {
     if (
       explanations.has(request.target) &&
       !(await confirmClear(
-        `${explanationTargetLabel(request.target)} の解説を作り直しますか？差分をもう一度 AI Agent に送ります`,
+        `${explanationSubject(request.target)}を作り直しますか？差分をもう一度 AI Agent に送ります`,
         REGENERATE_EXPLANATION,
       ))
     ) {
