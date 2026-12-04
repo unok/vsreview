@@ -3,12 +3,14 @@ import { E2E_TIMEOUT_MS, E2E_POLL_MS, CONTEXT_MENU_SETTLE_MS } from './timeouts'
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
-/** ページ内で { x, y }（またはその Promise）を返す式を評価し、その座標をクリックする。 */
-export async function clickWorkbenchElement(
-  locateExpression: string,
-  button: 'left' | 'right' = 'left',
-  webviewSelector?: string,
-): Promise<void> {
+type WorkbenchRequest = (
+  method: string,
+  params: Record<string, unknown>,
+  sessionId?: string,
+  deadline?: number,
+) => Promise<Record<string, unknown>>;
+
+async function withWorkbench<T>(action: (request: WorkbenchRequest) => Promise<T>): Promise<T> {
   const userData = process.env.VSREVIEW_E2E_USER_DATA;
   assert.ok(userData, 'E2E の user-data-dir が未指定です');
   const port = (await readFile(join(userData, 'DevToolsActivePort'), 'utf8')).split('\n')[0];
@@ -72,6 +74,33 @@ export async function clickWorkbenchElement(
     await wait<void>((resolve) => {
       socket.onopen = () => resolve();
     });
+    return await action(request);
+  } finally {
+    socket.close();
+  }
+}
+
+function evaluate(request: WorkbenchRequest, expression: string, sessionId?: string): Promise<Record<string, unknown>> {
+  return request('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+}
+
+export async function evaluateWorkbench<T>(expression: string): Promise<T | undefined> {
+  return withWorkbench(async (request) => {
+    const evaluated = await evaluate(request, expression);
+    if (evaluated.exceptionDetails) {
+      throw new Error(JSON.stringify(evaluated.exceptionDetails));
+    }
+    return (evaluated.result as { value?: T }).value;
+  });
+}
+
+/** ページ内で { x, y }（またはその Promise）を返す式を評価し、その座標をクリックする。 */
+export async function clickWorkbenchElement(
+  locateExpression: string,
+  button: 'left' | 'right' = 'left',
+  webviewSelector?: string,
+): Promise<void> {
+  await withWorkbench(async (request) => {
     let offset = { x: 0, y: 0 };
     let frameSession: string | undefined;
     if (webviewSelector) {
@@ -126,15 +155,7 @@ export async function clickWorkbenchElement(
         throw new Error(`Webview フレームに接続できませんでした (${webviewSelector})`, { cause: attachError });
       }
     }
-    const evaluated = await request(
-      'Runtime.evaluate',
-      {
-        expression: locateExpression,
-        awaitPromise: true,
-        returnByValue: true,
-      },
-      frameSession,
-    );
+    const evaluated = await evaluate(request, locateExpression, frameSession);
     const result = evaluated.result as { value?: { x: number; y: number } };
     if (!result.value || !Number.isFinite(result.value.x) || !Number.isFinite(result.value.y)) {
       const diagnostic = await request(
@@ -164,9 +185,7 @@ export async function clickWorkbenchElement(
     if (button === 'right') {
       await new Promise((resolve) => setTimeout(resolve, CONTEXT_MENU_SETTLE_MS));
     }
-  } finally {
-    socket.close();
-  }
+  });
 }
 
 /**

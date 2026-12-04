@@ -1,12 +1,13 @@
 import { exportMarkdown } from '../src/core/export';
 import { commentPurposeLabel } from '../src/core/presentation';
 import { runGit } from '../src/git/client';
-import { poll, waitForActiveEditor } from './timeouts';
+import { E2E_POLL_MS, poll, waitForActiveEditor } from './timeouts';
 import { clickCommentInput, clickCommentSaveButton, createCommentInput } from './commentInput';
 import { selectQuickPick } from './quickPick';
-import { clickWorkbenchElement, visibleElementExpression } from './workbench';
+import { clickWorkbenchElement, evaluateWorkbench, visibleElementExpression } from './workbench';
 import { commitAll } from '../fixtures/gitFixtures.mts';
 import { realpath, writeFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
 import { basename, dirname, join } from 'node:path';
@@ -539,6 +540,43 @@ export async function run(): Promise<void> {
     () => Promise.resolve(prDraft.getText() === prBody ? true : undefined),
     'PR コメントの本文が入力されませんでした',
   );
+  await writeFile(resultFile, JSON.stringify({ status: 'started', step: 'comment save failure' }));
+  const commentPatchFailure = process.env.VSREVIEW_E2E_COMMENT_PATCH_FAILURE;
+  assert.ok(commentPatchFailure);
+  const commentCount = api.comments.all.length;
+  await vscode.commands.executeCommand('notifications.clearAll');
+  await writeFile(commentPatchFailure, '', { flag: 'wx' });
+  await clickCommentSaveButton(prDraft.uri, 'question');
+  await poll(
+    () => Promise.resolve(lstatSync(commentPatchFailure, { throwIfNoEntry: false }) === undefined ? true : undefined),
+    'コメントのパッチ取得の失敗を注入できませんでした',
+  );
+  await vscode.commands.executeCommand('notifications.showList');
+  try {
+    const errorNotifications = async () => {
+      const messages = await evaluateWorkbench<string[]>(
+        `[...document.querySelectorAll('.notifications-center .notification-list-item')]
+            .filter(item => item.getClientRects().length && item.querySelector('.notification-list-item-icon.codicon-error'))
+            .map(item => item.querySelector('.notification-list-item-message').textContent)`,
+      );
+      assert.ok(messages !== undefined);
+      return messages;
+    };
+    await poll(async () => {
+      const messages = await errorNotifications();
+      assert.ok(messages.length <= 1, '保存失敗の通知が複数あります');
+      return messages.some((message) => message.includes('E2E comment patch failed')) ? true : undefined;
+    }, '保存失敗の通知がありません');
+    // VS Code がまとめる同文の二重通知は test/commands.test.ts の showErrorMessage の呼び出し回数で検出する。
+    await new Promise((resolve) => setTimeout(resolve, E2E_POLL_MS));
+    assert.equal((await errorNotifications()).length, 1, '待機後のエラー通知は1件のはずです');
+  } finally {
+    await vscode.commands.executeCommand('notifications.hideList');
+  }
+  assert.equal(api.comments.all.length, commentCount);
+  assert.equal(prDraft.isClosed, false);
+  assert.equal(prDraft.getText(), prBody);
+  await clickCommentInput(prDraft.uri);
   await clickCommentSaveButton(prDraft.uri, 'question');
   const prComment = await poll(
     () =>
@@ -549,6 +587,7 @@ export async function run(): Promise<void> {
   );
   assert.equal(prComment.pullRequest?.title, 'E2E PR review');
   assert.equal(prComment.purpose, 'question');
+  assert.equal(api.comments.all.length, commentCount + 1);
   // コメントスレッドのメニュー登録を含めて確かめるため、実ボタンを押す。
   await vscode.commands.executeCommand('workbench.action.focusCommentOnCurrentLine');
   for (const purpose of ['fix', 'question'] as const) {

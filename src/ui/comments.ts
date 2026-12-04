@@ -51,6 +51,7 @@ export class ReviewComments implements vscode.Disposable {
   private readonly queue = new SerialQueue();
   private readonly controller: vscode.CommentController;
   private readonly threads = new Map<vscode.CommentThread, string>();
+  private readonly rangeSaves = new WeakMap<vscode.CommentThread, Promise<void>>();
   // 最後に返した範囲と refresh の判定を比較する。
   // rangeUris は打鍵時に使い、まだ範囲を問い合わせられていない差分の右文書も対象にする。
   private readonly commentability = new Map<string, CommentabilityObservation>();
@@ -117,13 +118,23 @@ export class ReviewComments implements vscode.Disposable {
   get all(): readonly ReviewComment[] {
     return this.values;
   }
-  private mutate(change: (values: readonly ReviewComment[]) => ReviewComment[], previewId?: string): Promise<void> {
+  private mutate(
+    change: (values: readonly ReviewComment[]) => ReviewComment[],
+    { previewId, onRefreshError }: { previewId?: string; onRefreshError?: (error: unknown) => void } = {},
+  ): Promise<void> {
     return this.queue.run(async () => {
       const updated = change(this.values);
       await this.state.update(STORAGE_KEY, serialize(updated));
       this.values = updated;
-      await this.render({ previewId });
-      this.changed();
+      await this.render({ previewId }).catch(onRefreshError);
+      try {
+        this.changed();
+      } catch (error) {
+        if (!onRefreshError) {
+          throw error;
+        }
+        onRefreshError(error);
+      }
     });
   }
   private removeThreads(uri: vscode.Uri): void {
@@ -344,17 +355,48 @@ export class ReviewComments implements vscode.Disposable {
     ) {
       return;
     }
-    const reply = argument as unknown as vscode.CommentReply;
-    if (!reply.text.trim()) {
+    const { thread, text } = argument as unknown as vscode.CommentReply;
+    const existingSave = this.rangeSaves.get(thread);
+    if (existingSave) {
+      // VS Code 1.90 では保存中もボタンを押せる。再送だけ先に正常終了すると入力欄が閉じるため、先の結果を返す。
+      // 先の保存が成功すれば入力欄ごと閉じるので、再送の本文や種別が違っても先の送信を採る。
+      return existingSave;
+    }
+    if (!text.trim()) {
       return;
     }
+    const { uri, range } = thread;
+    const saving = this.saveRangeComment(uri, range, text, purpose).then(
+      () => {
+        try {
+          thread.dispose();
+        } catch (error) {
+          showError(error);
+        }
+      },
+      (error: unknown) => {
+        this.rangeSaves.delete(thread);
+        showError(error);
+        throw error;
+      },
+    );
+    // 失敗時だけ削除する。入力欄が閉じる前に受け付けた再送が遅れて届いても、成功後は二重に保存しない。
+    this.rangeSaves.set(thread, saving);
+    return saving;
+  }
+  private async saveRangeComment(
+    uri: vscode.Uri,
+    range: vscode.Range,
+    text: string,
+    purpose: CommentPurpose,
+  ): Promise<void> {
     // 管理外 URI を openTextDocument に渡す前に拒否する。
-    if (!(await this.documents.targetFrom(reply.thread.uri))) {
+    if (!(await this.documents.targetFrom(uri))) {
       throw new Error(NOT_COMMENTABLE);
     }
-    const doc = await vscode.workspace.openTextDocument(reply.thread.uri);
+    const doc = await vscode.workspace.openTextDocument(uri);
     const ref = await this.documents.assertCommentable(doc);
-    const { startLine, endLine } = commentLines(reply.thread.range);
+    const { startLine, endLine } = commentLines(range);
     // 変更 hunk の外の行にも前後3行の抜粋を付けるため、文書全体が入る context を要求する。
     const patch = await this.access.client(ref.repo).patch(ref.parent, ref.commit.hash, ref.file, doc.lineCount);
     const current = await this.documents.assertCommentable(doc);
@@ -362,15 +404,15 @@ export class ReviewComments implements vscode.Disposable {
       throw new Error(REVIEW_TARGET_CHANGED);
     }
     const comment: ReviewComment = {
-      ...this.base(ref, reply.text),
+      ...this.base(ref, text),
       purpose,
       side: ref.side,
       startLine,
       endLine,
       ...anchorContext(doc.getText(), patch, ref.side, startLine, endLine),
     };
-    await this.mutate((values) => [...values, comment]);
-    reply.thread.dispose();
+    // 永続化後の表示エラーで、保存済みの本文を再送させない。
+    await this.mutate((values) => [...values, comment], { onRefreshError: showError });
   }
   async addFileComment(target: FileTarget, document?: vscode.TextDocument): Promise<void> {
     this.access.assertKnown(target.repo);
@@ -462,7 +504,7 @@ export class ReviewComments implements vscode.Disposable {
     }
     await this.mutate(
       (values) => values.map((c) => (c.id === id ? { ...c, body, updatedAt: new Date().toISOString() } : c)),
-      id,
+      { previewId: id },
     );
   }
   cancelEdit(argument: unknown): void {

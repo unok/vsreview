@@ -28,16 +28,18 @@ export function showWarning(
 export async function confirmClear(text: string, action = '全削除'): Promise<boolean> {
   return (await showWarning(text, { modal: true }, action)) === action;
 }
+/** `propagateError` を指定すると通知せずに失敗をそのまま返す。通知は呼び出し先が行う。 */
 export function registerCommand(
   context: vscode.ExtensionContext,
   name: string,
   callback: (...args: unknown[]) => unknown,
+  options: { propagateError?: boolean } = {},
 ): void {
   context.subscriptions.push(
     vscode.commands.registerCommand(`vsreview.${name}`, (...args: unknown[]) =>
       Promise.resolve()
         .then(() => callback(...args))
-        .catch(showError),
+        .catch(options.propagateError ? undefined : showError),
     ),
   );
 }
