@@ -1,24 +1,355 @@
 import * as executable from '../src/git/executable.mts';
 import childProcess from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync, readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { setImmediate as nextIoTurn } from 'node:timers/promises';
 import { parseTreeRecord, type TreeRecord } from '../src/core/gitParsing';
 import { GitStreamReader, copyBlob } from '../src/git/blobStream';
 import { resolveGitExecutable } from '../src/git/executable.mts';
 import { commandEnvironment } from '../src/git/environment';
+import { captureUncommittedChanges } from '../src/git/uncommitted';
 import {
   GitClient,
   GitError,
+  isGitOutputLimitError,
   runGit,
   runGitStream,
-  GIT_FETCH_TIMEOUT_MS,
+  runGitText,
   splitPathspecs,
   PATHSPEC_BATCH_MAX_BYTES,
 } from '../src/git/client';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, onTestFinished } from 'vitest';
 import { readFile, writeFile, mkdir, rm, rename, unlink, chmod } from 'node:fs/promises';
 import { join, delimiter, isAbsolute, basename } from 'node:path';
-import { pullRequestRepository, repository, temporaryDirectory, gitProcesses } from './fixtures';
-import { commitAll, gitAsAuthor } from './gitFixtures';
+import {
+  EXIT_IF_TEST_COMMAND_HANGS,
+  deferred,
+  fakeExecutable,
+  firstCommandChild,
+  pullRequestRepository,
+  repository,
+  temporaryDirectory,
+  gitProcesses,
+} from './fixtures';
+import { commitAll, createTemporaryDirectory, gitAsAuthor } from './gitFixtures';
+
+describe('Git コマンドの実行期限', () => {
+  it.each([
+    {
+      command: 'log',
+      timeout: 120_000,
+      run: (repo: string) => runGitText(repo, ['log']),
+      message: 'git log: 120 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'rev-parse',
+      timeout: 120_000,
+      run: (repo: string) => new GitClient(repo).head(),
+      message: 'git rev-parse: 120 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'fetch',
+      timeout: 30_000,
+      run: (repo: string) => new GitClient(repo).fetch('origin', 'refs/pull/12/head'),
+      message: 'git fetch: 30 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'status',
+      timeout: 250,
+      run: (repo: string) => runGit(repo, ['status'], '', { timeout: 250 }),
+      message: 'git status: 0.25 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'check-ignore',
+      timeout: 120_000,
+      run: (repo: string) => new GitClient(repo).ignoredPaths(['file']),
+      message: 'git check-ignore: 120 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'cat-file',
+      timeout: 120_000,
+      run: (repo: string) => new GitClient(repo).hasCommit('a'.repeat(40)),
+      message: 'git cat-file: 120 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'merge-base',
+      timeout: 120_000,
+      run: (repo: string) => new GitClient(repo).isAncestor('a'.repeat(40), 'b'.repeat(40)),
+      message: 'git merge-base: 120 秒以内に応答がありませんでした',
+    },
+    {
+      command: 'config',
+      timeout: 120_000,
+      run: (repo: string) => new GitClient(repo).remotes(),
+      message: 'git config: 120 秒以内に応答がありませんでした',
+    },
+  ])('$command の期限で子を止め、終了コード 0 でも部分出力を捨てる', async ({ command, timeout, run, message }) => {
+    const path = await fakeExecutable(
+      'git',
+      `
+if (process.argv.includes('remote')) {
+  process.stdout.write('origin\\n');
+  return;
+}
+process.on('SIGTERM', () => process.exit(0));
+process.stderr.write('partial stderr');
+process.stdout.write('partial stdout');
+${EXIT_IF_TEST_COMMAND_HANGS}
+`,
+    );
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const repo = await temporaryDirectory();
+    const execution = deferred<childProcess.ChildProcess>();
+    const execFile = childProcess.execFile;
+    gitProcesses().mockImplementation((file, args, options, callback) => {
+      const child = execFile(file, args, options, callback);
+      if (args?.includes(command)) {
+        execution.resolve(child);
+      }
+      return child;
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = run(repo).then(
+      (output) => output,
+      (error: unknown) => error,
+    );
+    const child = await execution.promise;
+    await once(child.stdout!, 'data');
+    vi.advanceTimersByTime(timeout - 1);
+    expect(child.killed).toBe(false);
+    vi.advanceTimersByTime(1);
+    const error = await result;
+    expect(error).toBeInstanceOf(GitError);
+    expect(error).toMatchObject({ message, exitCode: undefined });
+    expect(child.exitCode).toBe(0);
+    expect(child.signalCode).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('パイプが閉じると 1 秒待たずに 1 MiB の標準出力を返す', async () => {
+    const path = await fakeExecutable('git', 'process.stdout.write("x".repeat(1_048_576));');
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const repo = await temporaryDirectory();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const output = await runGit(repo, ['status']);
+    expect(output.equals(Buffer.alloc(1_048_576, 'x'))).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('未コミットのスナップショットの add は 120 秒で停止せず 10 分で期限切れになる', async () => {
+    const { git } = await repository();
+    const path = await fakeExecutable('git', `process.stdout.write('ready'); ${EXIT_IF_TEST_COMMAND_HANGS}`);
+    const execution = deferred<childProcess.ChildProcess>();
+    const execFile = childProcess.execFile;
+    gitProcesses().mockImplementation((file, args, options, callback) => {
+      if (args?.includes('add') && args.includes('-A')) {
+        const child = execFile(path, args, options, callback);
+        execution.resolve(child);
+        return child;
+      }
+      return execFile(file, args, options, callback);
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = captureUncommittedChanges(git).catch((error: unknown) => error);
+    const child = await execution.promise;
+    await once(child.stdout!, 'data');
+    vi.advanceTimersByTime(120_000);
+    expect(child.killed).toBe(false);
+    vi.advanceTimersByTime(479_999);
+    expect(child.killed).toBe(false);
+    vi.advanceTimersByTime(1);
+    expect(await result).toMatchObject({ message: 'git add: 600 秒以内に応答がありませんでした' });
+    expect(child.signalCode).toBe('SIGTERM');
+  });
+
+  it('SIGTERM で終了しない子を 5 秒の猶予後に強制終了する', async () => {
+    const path = await fakeExecutable(
+      'git',
+      `
+process.on('SIGTERM', () => process.stdout.write('got SIGTERM'));
+process.stdout.write('ready');
+${EXIT_IF_TEST_COMMAND_HANGS}
+`,
+    );
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const repo = await temporaryDirectory();
+    const processes = gitProcesses();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = runGit(repo, ['status'], '', { timeout: 250 }).catch((error: unknown) => error);
+    const child = firstCommandChild(processes);
+    const kill = vi.spyOn(child, 'kill');
+    await once(child.stdout!, 'data');
+    const term = once(child.stdout!, 'data');
+    vi.advanceTimersByTime(250);
+    await expect(term).resolves.toEqual([Buffer.from('got SIGTERM')]);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(kill).not.toHaveBeenCalledWith('SIGKILL');
+    vi.advanceTimersByTime(1);
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+    expect(await result).toMatchObject({ message: 'git status: 0.25 秒以内に応答がありませんでした' });
+    expect(child.signalCode).toBe('SIGKILL');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each([
+    { timing: '期限前（成功）', exitCode: 0, expected: 'x'.repeat(1_048_576) },
+    { timing: '期限前（失敗）', exitCode: 128, expected: { message: 'git status: status failed', exitCode: 128 } },
+    { timing: '期限後', exitCode: undefined, expected: { message: 'git status: 120 秒以内に応答がありませんでした' } },
+  ])('出力パイプを孫が保持し、直接の子が $timing に終了する', async ({ exitCode, expected }) => {
+    const repo = await createTemporaryDirectory();
+    const pidFile = join(repo, 'descendant.pid');
+    onTestFinished(async () => {
+      try {
+        if (existsSync(pidFile)) {
+          process.kill(Number(readFileSync(pidFile, 'utf8')), 'SIGKILL');
+        }
+      } finally {
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+    const path = await fakeExecutable(
+      'git',
+      `
+const descendant = require('node:child_process').spawn(
+  process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: ['ignore', 'inherit', 'inherit'] },
+);
+descendant.unref();
+require('node:fs').writeFileSync(${JSON.stringify(pidFile)}, String(descendant.pid));
+process.stdout.write(${exitCode === 0 ? "'x'.repeat(1_048_576)" : "'ready\\n'"});
+process.stderr.write('status failed');
+${exitCode === undefined ? EXIT_IF_TEST_COMMAND_HANGS : `process.exitCode = ${exitCode};`}
+`,
+    );
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const processes = gitProcesses();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const settled = vi.fn();
+    const result = runGitText(repo, ['status']).catch((error: unknown) => error);
+    void result.then(settled);
+    const child = firstCommandChild(processes);
+    const exited = once(child, 'exit');
+    await once(child.stdout!, 'data');
+    const descendant = Number(await readFile(pidFile, 'utf8'));
+    if (exitCode !== undefined) {
+      await exited;
+      vi.advanceTimersByTime(999);
+      await nextIoTurn();
+      await nextIoTurn();
+      expect(settled).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+    } else {
+      vi.advanceTimersByTime(120_000);
+      await exited;
+    }
+    const outcome = await result;
+    expect(() => process.kill(descendant, 0)).not.toThrow();
+    if (typeof expected === 'string') {
+      expect(outcome).toBe(expected);
+    } else {
+      expect(outcome).toMatchObject(expected);
+    }
+    if (exitCode !== undefined) {
+      expect(child.killed).toBe(false);
+    }
+  });
+
+  it('期限 0 では時計を進めても標準出力を返す', async () => {
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(
+      await fakeExecutable('git', 'process.stdout.write("ok\\n");'),
+    );
+    const repo = await temporaryDirectory();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = runGit(repo, ['status'], Buffer.alloc(0), { timeout: 0 });
+    expect(vi.getTimerCount()).toBe(0);
+    vi.advanceTimersByTime(120_000);
+    await expect(result).resolves.toEqual(Buffer.from('ok\n'));
+  });
+
+  it('HEAD の終了コード 1 は未作成として扱う', async () => {
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(await fakeExecutable('git', 'process.exit(1);'));
+    const git = new GitClient(await temporaryDirectory());
+    await expect(git.head()).resolves.toBeUndefined();
+  });
+
+  it('外部の SIGTERM による終了では従来の失敗理由を返す', async () => {
+    const path = await fakeExecutable(
+      'git',
+      `
+process.stderr.write('external termination');
+process.stdout.write('ready');
+${EXIT_IF_TEST_COMMAND_HANGS}
+`,
+    );
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const repo = await temporaryDirectory();
+    const processes = gitProcesses();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = runGit(repo, ['status']);
+    const child = firstCommandChild(processes);
+    await once(child.stdout!, 'data');
+    process.kill(child.pid!, 'SIGTERM');
+    await expect(result).rejects.toMatchObject({ message: 'git status: external termination', exitCode: undefined });
+    expect(child.signalCode).toBe('SIGTERM');
+    expect(child.killed).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('check-ignore の失敗では Git の全体オプションを接頭辞に使わない', async () => {
+    const path = await fakeExecutable('git', 'process.stderr.write("invalid ignore rules"); process.exit(128);');
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const git = new GitClient(await temporaryDirectory());
+    await expect(git.ignoredPaths(['file'])).rejects.toThrow('git check-ignore: invalid ignore rules');
+  });
+
+  it.each(['stdout', 'stderr'])('%s が出力上限を超えたら上限のエラーを返す', async (stream) => {
+    const path = await fakeExecutable('git', `process.${stream}.write('abc');`);
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const repo = await temporaryDirectory();
+    const execFile = childProcess.execFile;
+    gitProcesses().mockImplementationOnce((command, args, options, callback) =>
+      execFile(command, args, { ...options, maxBuffer: 2 }, callback),
+    );
+    const error = await runGit(repo, ['diff']).catch((failure: unknown) => failure);
+    expect(isGitOutputLimitError(error)).toBe(true);
+    expect(error).toMatchObject({ exitCode: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' });
+  });
+
+  it.each([true, false])('出力上限が先に発生した場合だけ上限のエラーを保つ: %s', async (outputLimitFirst) => {
+    const path = await fakeExecutable(
+      'git',
+      `
+process.on('SIGTERM', () => {
+  if (!${outputLimitFirst}) process.stdout.write('abc');
+});
+process.stdout.write(${outputLimitFirst ? "'abc'" : "'a'"});
+${EXIT_IF_TEST_COMMAND_HANGS}
+`,
+    );
+    vi.spyOn(executable, 'gitExecutable').mockReturnValue(path);
+    const repo = await temporaryDirectory();
+    const execFile = childProcess.execFile;
+    const processes = gitProcesses().mockImplementationOnce((command, args, options, callback) =>
+      execFile(command, args, { ...options, maxBuffer: 2 }, callback),
+    );
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const result = runGit(repo, ['diff'], '', { timeout: 250 }).catch((error: unknown) => error);
+    const child = firstCommandChild(processes);
+    await once(child.stdout!, 'data');
+    expect(child.killed).toBe(outputLimitFirst);
+    const overflow = outputLimitFirst ? undefined : once(child.stdout!, 'data');
+    vi.advanceTimersByTime(250);
+    await overflow;
+    vi.advanceTimersByTime(5_000);
+    const error = await result;
+    expect(isGitOutputLimitError(error)).toBe(outputLimitFirst);
+    if (outputLimitFirst) {
+      expect(child.signalCode).toBe('SIGKILL');
+    } else {
+      expect(error).toMatchObject({ message: 'git diff: 0.25 秒以内に応答がありませんでした' });
+    }
+  });
+});
 
 describe('git', () => {
   it.each([128, 129])(
@@ -626,7 +957,7 @@ describe('git', () => {
 
   describe('バックグラウンド fetch', () => {
     it.each([false, true])(
-      'FETCH_HEAD の既存有無 %s を変えずに取得し、非対話と timeout を指定する',
+      'FETCH_HEAD の既存有無 %s を変えず、Git・SSH・資格情報マネージャーの対話入力を無効にして取得する',
       async (existing) => {
         const { git, saved } = await pullRequestRepository();
         const fetchHead = join((await git.directories()).gitDir, 'FETCH_HEAD');
@@ -650,7 +981,6 @@ describe('git', () => {
           ]),
         );
         expect(call[2]).toMatchObject({
-          timeout: GIT_FETCH_TIMEOUT_MS,
           env: {
             GIT_TERMINAL_PROMPT: '0',
             GIT_ASKPASS: '',

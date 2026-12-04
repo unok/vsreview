@@ -1,15 +1,19 @@
 import {
+  EXIT_IF_TEST_COMMAND_HANGS,
   pullRequest as defaultPullRequest,
   repository,
   temporaryDirectory,
   pullRequestRepository,
   gitProcesses,
+  fakeExecutable,
+  firstCommandChild,
 } from './fixtures';
 import { PULL_REQUEST_FIELDS, PULL_REQUEST_REVISION_CHANGED } from '../src/core/pullRequests';
+import { once } from 'node:events';
 import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { GhClient, GH_TIMEOUT_MS, type GhExecutor } from '../src/git/gh';
+import { GhClient, type GhExecutor } from '../src/git/gh';
 import { preparePullRequest, resolvePullRequestRemote, restorePullRequestComparison } from '../src/git/pullRequests';
 import { GitClient, GitError, runGit } from '../src/git/client';
 import { commitAll } from './gitFixtures';
@@ -119,9 +123,7 @@ describe('gh', () => {
 
   describe('GitHub CLI の実行本体', () => {
     async function executable(script: string) {
-      const bin = await temporaryDirectory();
-      await writeFile(join(bin, 'gh'), `#!${process.execPath}\n${script}`, { mode: 0o755 });
-      vi.stubEnv('PATH', bin);
+      vi.stubEnv('PATH', dirname(await fakeExecutable('gh', script)));
       vi.resetModules();
       return (await import('../src/git/gh.js')).runGh;
     }
@@ -131,7 +133,7 @@ describe('gh', () => {
       const { runGh } = await import('../src/git/gh.js');
       await expect(runGh('/repo', [])).rejects.toThrow('gh 実行ファイルが見つかりません');
     });
-    it('shell を使わず引数・cwd・隔離した環境・timeout を子プロセスに渡す', async () => {
+    it('shell を使わず引数・cwd・隔離した環境を子プロセスに渡す', async () => {
       const runGh = await executable(
         `process.stdout.write(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), repo: process.env.GH_REPO, gitDir: process.env.GIT_DIR, locale: process.env.LC_ALL, prompt: process.env.GH_PROMPT_DISABLED, pager: process.env.GH_PAGER }));`,
       );
@@ -139,6 +141,7 @@ describe('gh', () => {
       vi.stubEnv('GIT_DIR', '/untrusted');
       const root = await temporaryDirectory();
       const processes = gitProcesses();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
       expect(JSON.parse(await runGh(root, ['pr', 'view', '12; echo unsafe']))).toEqual({
         args: ['pr', 'view', '12; echo unsafe'],
         cwd: root,
@@ -146,9 +149,36 @@ describe('gh', () => {
         prompt: '1',
         pager: 'cat',
       });
-      expect(processes.mock.calls[0]?.[2]).toMatchObject({ timeout: GH_TIMEOUT_MS, cwd: root });
+      expect(processes.mock.calls[0]?.[2]).toMatchObject({ cwd: root });
       expect(processes.mock.calls[0]?.[2]).not.toHaveProperty('shell');
+      expect(vi.getTimerCount()).toBe(0);
     });
+    it.each([false, true])(
+      '30 秒で gh を止め、終了後に期限切れを返す（SIGTERM で正常終了: %s）',
+      async (exitsCleanly) => {
+        const runGh = await executable(`
+${exitsCleanly ? "process.on('SIGTERM', () => process.exit(0));" : ''}
+process.stderr.write('partial stderr');
+process.stdout.write('{');
+${EXIT_IF_TEST_COMMAND_HANGS}
+`);
+        const root = await temporaryDirectory();
+        const processes = gitProcesses();
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const result = runGh(root, ['pr', 'view', '12']).catch((error: unknown) => error);
+        const child = firstCommandChild(processes);
+        await once(child.stdout!, 'data');
+        vi.advanceTimersByTime(29_999);
+        expect(child.killed).toBe(false);
+        vi.advanceTimersByTime(1);
+        const error = await result;
+        expect(error).toBeInstanceOf(Error);
+        expect(error).toMatchObject({ message: 'gh: 30 秒以内に応答がありませんでした' });
+        expect(child.signalCode).toBe(exitsCleanly ? null : 'SIGTERM');
+        expect(child.exitCode).toBe(exitsCleanly ? 0 : null);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
     it.each([true, false])('実行失敗で stderr の有無 %s に応じた理由を返す', async (stderr) => {
       const runGh = await executable(`${stderr ? "process.stderr.write('not logged in');" : ''}process.exit(1);`);
       await expect(runGh(await temporaryDirectory(), ['pr', 'list'])).rejects.toThrow(
