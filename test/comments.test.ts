@@ -8,6 +8,10 @@ import {
   MemoryState,
   accessFor,
   gitProcesses,
+  deferred,
+  waitFor,
+  shownInputBox,
+  submitInputBox,
 } from './fixtures';
 import type * as vscode from 'vscode';
 import type { RepositoryAccess } from '../src/ui/repositories';
@@ -95,8 +99,7 @@ describe('comments', () => {
         purpose,
       );
     }
-    input.mockResolvedValueOnce('file');
-    await service.addFileComment(target);
+    await submitInputBox(() => service.addFileComment(target), 'file');
     expect(service.all.map((c) => [c.side, c.startLine, c.endLine])).toEqual([
       ['new', 3, 3],
       ['old', 1, 2],
@@ -131,8 +134,7 @@ describe('comments', () => {
     await service.delete(first);
     expect(service.all.map((c) => c.side)).toEqual(['old', 'file']);
     for (const body of [undefined, '   ']) {
-      input.mockResolvedValueOnce(body);
-      await service.addFileComment(target);
+      await submitInputBox(() => service.addFileComment(target), body);
     }
     expect(service.all).toHaveLength(2);
   });
@@ -374,8 +376,7 @@ describe('comments', () => {
       await service.addRangeComment(reply(doc, '理由は何ですか', new Range(0, 0, 0, 1)));
       await service.addRangeComment(reply(doc, '範囲の質問', new Range(0, 0, 1, 1)));
     }
-    input.mockResolvedValueOnce('ファイルの質問');
-    await service.addFileComment(target);
+    await submitInputBox(() => service.addFileComment(target), 'ファイルの質問');
     expect(service.all).toHaveLength(5);
     expect(service.all.every((c) => c.purpose === 'fix')).toBe(true);
     expect(deserialize(state.value).every((c) => c.purpose === 'fix')).toBe(true);
@@ -923,12 +924,10 @@ describe('comments', () => {
     await service.refresh();
     disposeAfter(service);
     for (const value of [undefined, '  ']) {
-      input.mockResolvedValueOnce(value);
-      await service.addFileComment(target);
+      await submitInputBox(() => service.addFileComment(target), value);
       expect(service.all).toEqual([]);
     }
-    input.mockResolvedValueOnce('file note');
-    await service.addFileComment(target);
+    await submitInputBox(() => service.addFileComment(target), 'file note');
     const comment = service.all[0]!;
     expect(comment).toMatchObject({ side: 'file', startLine: 0, endLine: 0 });
     input.mockResolvedValueOnce('edited');
@@ -939,6 +938,144 @@ describe('comments', () => {
       await service.edit({ kind: 'comment', comment });
       expect(service.all[0]?.body).toBe('edited');
     }
+  });
+
+  describe('ファイルコメントの入力欄', () => {
+    let service: ReviewComments;
+    beforeEach(async () => {
+      state.value = undefined;
+      service = new ReviewComments(state, vi.fn(), documents, access, { review: () => undefined });
+      disposeAfter(service);
+      await service.refresh();
+    });
+
+    it.each(['構成を確認', '  前後の空白  '])('%j をそのまま修正依頼として保存し、入力欄を閉じる', async (body) => {
+      const { box, pending } = await shownInputBox(() => service.addFileComment(target));
+      expect(box).toMatchObject({
+        title: 'ファイル全体へのレビューコメント',
+        prompt: 'main.ts',
+        ignoreFocusOut: true,
+        value: '',
+      });
+      box.value = body;
+      box.accept();
+      await pending;
+      expect(deserialize(state.value)).toMatchObject([
+        { body, side: 'file', purpose: 'fix', startLine: 0, endLine: 0 },
+      ]);
+      expect(box.visible).toBe(false);
+      expect(box.dispose).toHaveBeenCalledTimes(1);
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['空文字で確定', ''],
+      ['空白だけで確定', ' \t\n'],
+      ['外から閉じる', undefined],
+    ] as const)('%sと保存せずに終了し、次の入力欄では保存できる', async (_action, body) => {
+      const { box, pending } = await shownInputBox(() => service.addFileComment(target));
+      box.value = '確定していない本文';
+      if (body === undefined) {
+        box.hide();
+      } else {
+        box.value = body;
+        box.accept();
+      }
+      await pending;
+      expect(service.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+      expect(box.dispose).toHaveBeenCalledTimes(1);
+      await submitInputBox(() => service.addFileComment(target), '次の本文');
+      expect(service.all.map((comment) => comment.body)).toEqual(['次の本文']);
+    });
+
+    it.each([
+      ['最初の本文', ['最初の本文']],
+      ['修正した本文', ['修正した本文']],
+      ['', []],
+      [' \t\n', []],
+    ] as const)('書き込み失敗後、同じ入力欄で %j を確定して閉じる', async (body, bodies) => {
+      state.fail = true;
+      const { box, pending } = await shownInputBox(() => service.addFileComment(target));
+      box.value = '最初の本文';
+      box.accept();
+      await waitFor(() => expect(box.busy).toBe(false));
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: disk full');
+      expect(service.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+      expect(box).toMatchObject({ visible: true, value: '最初の本文', busy: false, enabled: true });
+      expect(box.dispose).not.toHaveBeenCalled();
+      box.value = body;
+      box.accept();
+      await pending;
+      expect(state.writes).toHaveLength(bodies.length);
+      expect(service.all.map((comment) => comment.body)).toEqual(bodies);
+      expect(box.visible).toBe(false);
+      expect(box.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['連続で確定する', false, false, ['最初の本文'], []],
+      ['閉じても保存に成功する', true, false, ['最初の本文'], []],
+      ['閉じた後に保存に失敗する', true, true, [], [['VSReview: disk full']]],
+    ] as const)('保存中に%s', async (_scenario, hide, fail, bodies, notifications) => {
+      state.fail = fail;
+      const entered = deferred<void>();
+      const release = deferred<void>();
+      const update = state.update.bind(state);
+      const write = vi.spyOn(state, 'update').mockImplementationOnce(async (key, value) => {
+        entered.resolve();
+        await release.promise;
+        await update(key, value);
+      });
+      const { box, pending } = await shownInputBox(() => service.addFileComment(target));
+      let finished = false;
+      void pending.then(() => {
+        finished = true;
+      });
+      box.value = '最初の本文';
+      box.accept();
+      try {
+        await entered.promise;
+        expect(box).toMatchObject({ visible: true, busy: true, enabled: true });
+        if (hide) {
+          box.hide();
+        } else {
+          box.accept();
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(finished).toBe(false);
+        expect(state.writes).toEqual([]);
+      } finally {
+        release.resolve();
+      }
+      await pending;
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(state.writes).toHaveLength(bodies.length);
+      expect(service.all.map((comment) => comment.body)).toEqual(bodies);
+      expect(window.showErrorMessage.mock.calls).toEqual(notifications);
+      expect(box.visible).toBe(false);
+      expect(box.show).toHaveBeenCalledTimes(1);
+      expect(box.dispose).toHaveBeenCalledTimes(1);
+    });
+
+    it('書き込み後に描画が失敗しても保存済みとして入力欄を閉じる', async () => {
+      const update = state.update.bind(state);
+      vi.spyOn(state, 'update').mockImplementationOnce(async (key, value) => {
+        await update(key, value);
+        vi.spyOn(documents, 'openDiffs').mockRejectedValueOnce(new Error('スレッドの描画失敗'));
+      });
+      const { box, pending } = await shownInputBox(() => service.addFileComment(target));
+      box.value = '保存済みの本文';
+      box.accept();
+      await pending;
+      expect(service.all.map((comment) => comment.body)).toEqual(['保存済みの本文']);
+      expect(state.writes).toHaveLength(1);
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: スレッドの描画失敗');
+      expect(box.visible).toBe(false);
+      expect(box.dispose).toHaveBeenCalledTimes(1);
+    });
   });
   it('空本文・不正URI・未知IDでは保存しない', async () => {
     const original = structuredClone(saved);
@@ -1085,7 +1222,10 @@ describe('comments', () => {
     expect(service.all).toEqual([]);
     expect(state.writes).toHaveLength(1);
   });
-  it('入力待ちの内容変更と異なるコミットのファイルコメントを拒否する', async () => {
+  it.each([
+    ['バッファ', 'VSReview: 作業ツリーの内容がコミットと一致しません。差分を開き直してください'],
+    ['比較', 'VSReview: レビュー対象が変わりました。差分を開き直してください'],
+  ] as const)('入力待ちに%sが変わったファイルコメントは、通知して本文を残す', async (change, message) => {
     const service = new ReviewComments(state, vi.fn(), documents, access, { review: () => undefined });
     await service.refresh();
     disposeAfter(service);
@@ -1095,12 +1235,25 @@ describe('comments', () => {
     await expect(
       service.addFileComment({ ...target, commit: { ...target.commit, hash: target.parent } }, doc),
     ).rejects.toThrow('レビュー対象が変わりました。差分を開き直してください');
-    input.mockImplementationOnce(() => {
+    expect(window.createInputBox).not.toHaveBeenCalled();
+    const { box, pending } = await shownInputBox(() => service.addFileComment(target, doc));
+    if (change === 'バッファ') {
       vi.spyOn(doc, 'getText').mockReturnValue('edited during prompt');
-      return Promise.resolve('comment');
-    });
-    await expect(service.addFileComment(target, doc)).rejects.toThrow(WORKING_TREE_MISMATCH);
+    } else {
+      await commitAll(target.repo, '別の比較', { amend: true });
+      const commit = (await new GitClient(target.repo).log(0, 1))[0]!;
+      activateTab(new TabInputTextDiff(revisionUri({ ...target, commit }, 'old'), uris.right));
+    }
+    box.value = '最初の本文';
+    box.accept();
+    await waitFor(() => expect(box.busy).toBe(false));
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(message);
     expect(state.writes).toEqual([]);
+    expect(service.all).toEqual([saved]);
+    expect(box).toMatchObject({ visible: true, value: '最初の本文', busy: false, enabled: true });
+    box.hide();
+    await pending;
+    expect(box.dispose).toHaveBeenCalledTimes(1);
   });
   it.each(['fix', 'question'] as const)('patch取得中に対象が変わったら %s を保存しない', async (purpose) => {
     await commitAll(target.repo, 'switched', { amend: true });
@@ -1223,7 +1376,7 @@ describe('comments', () => {
     await expect(service.addFileComment({ ...target, repo: '/outside' })).rejects.toThrow(
       'ワークスペース外のリポジトリは参照できません',
     );
-    expect(input).not.toHaveBeenCalled();
+    expect(window.createInputBox).not.toHaveBeenCalled();
     expect(state.writes).toEqual([]);
   });
   it.each(['commit', 'mergeBase', 'number'] as const)(
@@ -1339,8 +1492,7 @@ describe('comments', () => {
     await service.refresh();
     disposeAfter(service);
     if (side === 'file') {
-      input.mockResolvedValueOnce('saved PR comment');
-      await service.addFileComment(prTarget);
+      await submitInputBox(() => service.addFileComment(prTarget), 'saved PR comment');
     } else {
       const uri = revisionUri(prTarget, 'new');
       const doc = textDocument(uri, await new RevisionProvider(access).provideTextDocumentContent(uri));
@@ -1371,9 +1523,18 @@ describe('comments', () => {
     const service = new ReviewComments(state, vi.fn(), documents, access, { review: () => undefined });
     await service.refresh();
     disposeAfter(service);
-    input.mockResolvedValueOnce('question');
-    await expect(service.addFileComment(prTarget)).rejects.toThrow('PR の情報を取得できません');
+    const { box, pending } = await shownInputBox(() => service.addFileComment(prTarget));
+    box.value = 'question';
+    box.accept();
+    await waitFor(() => expect(box.busy).toBe(false));
+    expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: PR の情報を取得できません。一覧を更新して PR を開き直してください',
+    );
     expect(state.writes).toEqual([]);
+    expect(box).toMatchObject({ visible: true, value: 'question', busy: false, enabled: true });
+    box.hide();
+    await pending;
+    expect(box.dispose).toHaveBeenCalledTimes(1);
   });
   it('範囲削除の件数には保存待ちの削除を反映する', async () => {
     state.value = serialize([saved, { ...saved, id: 'second' }]);

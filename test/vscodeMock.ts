@@ -310,6 +310,43 @@ export const workspace = {
   },
 };
 const activeGroup = { activeTab: undefined as { input: unknown } | undefined, tabs: [] as { input: unknown }[] };
+let activeInputBox: { hide(): void } | undefined;
+
+function createInputBox() {
+  const accepted = new EventEmitter<void>();
+  const hidden = new EventEmitter<void>();
+  const box = {
+    value: '',
+    busy: false,
+    enabled: true,
+    title: '',
+    prompt: '',
+    ignoreFocusOut: false,
+    get visible() {
+      return activeInputBox === box;
+    },
+    accept: () => accepted.fire(),
+    onDidAccept: accepted.event,
+    onDidHide: hidden.event,
+    show: vi.fn(() => {
+      activeInputBox?.hide();
+      activeInputBox = box;
+    }),
+    hide: vi.fn(() => {
+      if (box.visible) {
+        activeInputBox = undefined;
+        hidden.fire();
+      }
+    }),
+    dispose: vi.fn(() => {
+      box.hide();
+      accepted.dispose();
+      hidden.dispose();
+    }),
+  };
+  return box;
+}
+
 export const window = {
   activeTextEditor: undefined as VSCode.TextEditor | undefined,
   tabGroups: {
@@ -350,6 +387,7 @@ export const window = {
     };
   }),
   showInputBox: input,
+  createInputBox: vi.fn(createInputBox),
   showWarningMessage: warning,
   showQuickPick: pick,
   showErrorMessage: vi.fn(),
@@ -431,6 +469,7 @@ export function resetVscode(): void {
   controller.commentingRangeProvider = undefined;
   window.tabGroups.all.splice(0, window.tabGroups.all.length, activeGroup);
   input.mockReset();
+  activeInputBox = undefined;
   warning.mockReset();
   pick.mockReset();
   commands.executeCommand.mockReset();

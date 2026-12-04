@@ -9,6 +9,8 @@ import {
   disposeAfter,
   deferred,
   waitFor,
+  shownInputBox,
+  submitInputBox,
   ASYNC_TEST_TIMEOUT_MS,
   workspaceFolder,
   extensionContext,
@@ -59,7 +61,6 @@ import {
   workspaceConfiguration,
   workspace,
   Uri,
-  input,
   watchers,
   warning,
   disposedThreads,
@@ -200,9 +201,8 @@ describe('commands', () => {
   it('未ステージ変更が消えたノードのファイルコメントは入力も保存も行わない', async () => {
     const { directory, api, unstaged } = await uncommittedFixture();
     await runGit(directory, ['add', '-A']);
-    input.mockClear();
     await commands.executeCommand('vsreview.addFileComment', unstaged);
-    expect(input).not.toHaveBeenCalled();
+    expect(window.createInputBox).not.toHaveBeenCalled();
     expect(api.comments.all).toEqual([]);
     expect(window.setStatusBarMessage).toHaveBeenCalledWith(
       'VSReview: 選択したファイルには未コミットの変更がなくなりました',
@@ -298,8 +298,7 @@ describe('commands', () => {
       throw new Error('file expected');
     }
     await writeFile(join(directory, 'a.ts'), 'ONE\ntwo\nnew snapshot\nfour\nFIVE\n');
-    input.mockResolvedValueOnce('file');
-    await commands.executeCommand('vsreview.addFileComment', unstaged);
+    await submitInputBox(() => commands.executeCommand('vsreview.addFileComment', unstaged), 'file');
     const file = api.comments.all[0]!;
     expect(file.commit).not.toBe(unstaged.commit.hash);
     expect(file).toMatchObject({ side: 'file', startLine: 0, uncommitted: { kind: 'unstaged' } });
@@ -307,8 +306,7 @@ describe('commands', () => {
     const pair = commands.executeCommand.mock.calls.filter(([name]) => name === 'vscode.diff').at(-1)!;
     const right = pair[2] as vscode.Uri;
     await writeFile(join(directory, 'a.ts'), 'later');
-    input.mockResolvedValueOnce('URI file');
-    await commands.executeCommand('vsreview.addFileComment', right);
+    await submitInputBox(() => commands.executeCommand('vsreview.addFileComment', right), 'URI file');
     expect(api.comments.all[1]?.commit).toBe(file.commit);
     await commands.executeCommand('vsreview.addRangeComment', {
       thread: controller.createCommentThread(right, new Range(2, 0, 2, 12) as vscode.Range, []),
@@ -390,8 +388,7 @@ describe('commands', () => {
   });
   it('変更済み判定後に内容を戻し、取得が失敗したら削除の確認も保存もしない', async () => {
     const { directory, api, state, unstaged } = await uncommittedFixture();
-    input.mockResolvedValueOnce('保存するコメント');
-    await commands.executeCommand('vsreview.addFileComment', unstaged);
+    await submitInputBox(() => commands.executeCommand('vsreview.addFileComment', unstaged), '保存するコメント');
     // 追加後の非同期判定を終えてから、取得失敗を注入する。
     await commands.executeCommand('vsreview.refresh');
     const saved = [...api.comments.all];
@@ -492,6 +489,35 @@ describe('commands', () => {
       return controller.createCommentThread(uri, new Range(0, 0, 0, 1) as vscode.Range, []);
     }
 
+    it('ファイルコメントの入力前に作業ツリーの不一致を通知する', async () => {
+      const { target, state, comments } = await setupRangeCommentCommands();
+      const uri = Uri.file(join(target.repo, 'file')) as vscode.Uri;
+      docs.push(textDocument(uri, '未保存の変更'));
+      activateTab(new TabInputTextDiff(revisionUri(target, 'old'), uri));
+      await commands.executeCommand('vsreview.addFileComment', uri);
+      expect(window.createInputBox).not.toHaveBeenCalled();
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+        'VSReview: 作業ツリーの内容がコミットと一致しません。差分を開き直してください',
+      );
+      expect(comments.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+    });
+
+    it('ファイルコメントの書き込み失敗を一度通知し、入力欄を閉じると正常終了する', async () => {
+      const { target, state, comments } = await setupRangeCommentCommands();
+      state.fail = true;
+      const { box, pending } = await shownInputBox(() => commands.executeCommand('vsreview.addFileComment', target));
+      box.value = '保存前の本文';
+      box.accept();
+      await waitFor(() => expect(box.busy).toBe(false));
+      expect(box).toMatchObject({ visible: true, value: '保存前の本文', busy: false, enabled: true });
+      expect(comments.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+      box.hide();
+      await expect(pending).resolves.toBeUndefined();
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: disk full');
+    });
+
     it('コマンド入口は不正引数を拒否し、検出済み差分へのコメントだけ保存する', async () => {
       const { target, state, comments, access } = await setupRangeCommentCommands();
       await commands.executeCommand('vsreview.openDiff', { ...target, repo: '/outside' });
@@ -566,8 +592,7 @@ describe('commands', () => {
       expect(state.writes).toHaveLength(writesBeforeQuestion + 1);
       expect(disposedThreads.has(questionThread)).toBe(true);
       await commands.executeCommand('vsreview.deleteComment', comments.all[0]);
-      input.mockResolvedValueOnce('clear through command');
-      await commands.executeCommand('vsreview.addFileComment', target);
+      await submitInputBox(() => commands.executeCommand('vsreview.addFileComment', target), 'clear through command');
       expect(comments.all.map((comment) => comment.body)).toEqual(['clear through command']);
       warning.mockResolvedValueOnce('全削除');
       await commands.executeCommand('vsreview.clearComments');
@@ -991,16 +1016,16 @@ describe('commands', () => {
       const workingUris = await documents.diffUris(node);
       activateTab(new TabInputTextDiff(workingUris.left, workingUris.right));
       window.tabGroups.all.push({ activeTab: undefined, tabs: [{ input: new TabInputText(workingUris.right) }] });
-      input.mockResolvedValueOnce('working file comment');
-      await commands.executeCommand('vsreview.addFileComment', Uri.file(join(directory, 'a')));
+      await submitInputBox(
+        () => commands.executeCommand('vsreview.addFileComment', Uri.file(join(directory, 'a'))),
+        'working file comment',
+      );
       expect(comments.all[0]?.body).toBe('working file comment');
       await commands.executeCommand('vsreview.deleteComment', comments.all[0]);
       const uri = revisionUri(node, 'new');
       await window.showTextDocument(await workspace.openTextDocument(uri));
-      input.mockResolvedValueOnce('file comment');
-      await commands.executeCommand('vsreview.addFileComment', uri);
-      input.mockResolvedValueOnce('active comment');
-      await commands.executeCommand('vsreview.addFileComment');
+      await submitInputBox(() => commands.executeCommand('vsreview.addFileComment', uri), 'file comment');
+      await submitInputBox(() => commands.executeCommand('vsreview.addFileComment'), 'active comment');
       expect(comments.all.map((comment) => comment.body)).toEqual(['file comment', 'active comment']);
       await commands.executeCommand('vsreview.openWorkingFile');
       expect(window.showTextDocument).toHaveBeenLastCalledWith(Uri.file(join(directory, 'a')), {
@@ -1398,8 +1423,10 @@ describe('コメントノードの一括削除コマンド', () => {
     warning.mockImplementationOnce(() => new Promise<string>((resolve) => (confirm = resolve)));
     const deleting = commands.executeCommand('vsreview.clearCommitComments', group);
     await waitFor(() => expect(confirm).toBeDefined());
-    input.mockResolvedValueOnce('added during confirmation');
-    await commands.executeCommand('vsreview.addFileComment', targetFromComment(first));
+    await submitInputBox(
+      () => commands.executeCommand('vsreview.addFileComment', targetFromComment(first)),
+      'added during confirmation',
+    );
     commentsChanged.mockClear();
     commitsChanged.mockClear();
     confirm!('削除');
@@ -1448,8 +1475,10 @@ describe('コメントノードの一括削除コマンド', () => {
   it('描画後に同じ比較へ追加されたコメントも実行時の対象に含める', async () => {
     const { api, tree, first } = await setupCommentNodes();
     const group = commentGroup(tree, 'one');
-    input.mockResolvedValueOnce('added before execution');
-    await commands.executeCommand('vsreview.addFileComment', targetFromComment(first));
+    await submitInputBox(
+      () => commands.executeCommand('vsreview.addFileComment', targetFromComment(first)),
+      'added before execution',
+    );
     warning.mockResolvedValueOnce('削除');
     await commands.executeCommand('vsreview.clearCommitComments', group);
     expect(api.comments.all.map((c) => c.id)).toEqual(['other-repo', 'pr', 'old-pr', 'other-pr']);
@@ -1685,8 +1714,10 @@ describe('指示をクリップボードにコピー', () => {
     }
     const pr = api.comments.all.find((c) => c.id === 'pr')!;
     const stale = { ...file, comments: [pr] };
-    input.mockResolvedValueOnce('同じPR比較へ追加');
-    await commands.executeCommand('vsreview.addFileComment', targetFromComment(pr));
+    await submitInputBox(
+      () => commands.executeCommand('vsreview.addFileComment', targetFromComment(pr)),
+      '同じPR比較へ追加',
+    );
     const added = api.comments.all.find((c) => c.body === '同じPR比較へ追加');
     expect(added).toBeDefined();
     const ids = ['pr', added!.id];
@@ -1780,8 +1811,10 @@ describe('指示をクリップボードにコピー', () => {
     expect(updated!.purpose).not.toBe(first.purpose);
     await commands.executeCommand('vsreview.copyInstructions', leaf);
     expectCopy([updated!]);
-    input.mockResolvedValueOnce('描画後に追加');
-    await commands.executeCommand('vsreview.addFileComment', targetFromComment(first));
+    await submitInputBox(
+      () => commands.executeCommand('vsreview.addFileComment', targetFromComment(first)),
+      '描画後に追加',
+    );
     const added = api.comments.all.find((c) => c.body === '描画後に追加');
     expect(added).toBeDefined();
     const ids = ['file', added!.id];
