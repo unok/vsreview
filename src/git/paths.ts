@@ -4,10 +4,14 @@ import { isRecord } from '../core/validation';
 import { lstat, mkdir, realpath, writeFile, rm, readFile } from 'node:fs/promises';
 import { isWithin } from '../core/paths';
 
+export function notDirectoryError(path: string): Error {
+  return new Error(`保存先がディレクトリではありません: ${path}`);
+}
+
 export async function directory(path: string): Promise<void> {
   await mkdir(path, { recursive: true });
   if (!(await existingDirectory(path))) {
-    throw new Error(`保存先がディレクトリではありません: ${path}`);
+    throw notDirectoryError(path);
   }
 }
 
@@ -23,7 +27,7 @@ export async function existingDirectory(path: string): Promise<boolean> {
     throw error;
   }
   if (!stats.isDirectory()) {
-    throw new Error(`保存先がディレクトリではありません: ${path}`);
+    throw notDirectoryError(path);
   }
   return true;
 }
@@ -51,10 +55,21 @@ export async function isRegularFileWithin(root: string, path: string): Promise<b
   }
 }
 
-async function filesystemAliases(directory: string, spelling: string, alias: string): Promise<boolean> {
+async function filesystemAliases(
+  directory: string,
+  spelling: string,
+  alias: string,
+  check?: () => Promise<void>,
+): Promise<boolean> {
   const path = join(directory, spelling);
+  if (check) {
+    await check();
+  }
   await writeFile(path, '', { flag: 'wx' });
   try {
+    if (check) {
+      await check();
+    }
     try {
       await lstat(join(directory, alias));
       return true;
@@ -65,16 +80,16 @@ async function filesystemAliases(directory: string, spelling: string, alias: str
       throw error;
     }
   } finally {
-    await rm(path);
+    await rm(path, { force: true });
   }
 }
-export async function isCaseInsensitiveFilesystem(directory: string): Promise<boolean> {
+export async function isCaseInsensitiveFilesystem(directory: string, check?: () => Promise<void>): Promise<boolean> {
   const name = `.case-probe-${randomUUID()}`;
-  return filesystemAliases(directory, name, name.toUpperCase());
+  return filesystemAliases(directory, name, name.toUpperCase(), check);
 }
-export function isNormalizationInsensitiveFilesystem(directory: string): Promise<boolean> {
+export function isNormalizationInsensitiveFilesystem(directory: string, check?: () => Promise<void>): Promise<boolean> {
   const name = `.normalization-probe-${randomUUID()}-é`;
-  return filesystemAliases(directory, name, name.normalize('NFD'));
+  return filesystemAliases(directory, name, name.normalize('NFD'), check);
 }
 
 export function decodeText(content: Buffer): string {

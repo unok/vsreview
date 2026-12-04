@@ -2,7 +2,8 @@ import { isUtf8 } from 'node:buffer';
 import { repositoryId } from './repositoryId';
 import { type TreeRecord, parseTreeRecordMetadata, GIT_REGULAR_MODES } from '../core/gitParsing';
 import {
-  directory,
+  existingDirectory,
+  notDirectoryError,
   isCaseInsensitiveFilesystem,
   isNormalizationInsensitiveFilesystem,
   isUnavailablePathError,
@@ -18,12 +19,11 @@ import {
   rename,
   rm,
   symlink,
-  writeFile,
   utimes,
   realpath,
   stat,
 } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { PromiseCache, SerialQueue, forEachConcurrent } from '../core/collections';
 import {
   archivePath,
@@ -45,17 +45,55 @@ export const LINK_PATH_CONCURRENCY = 16;
 
 class InvalidArchiveMetadata extends Error {}
 
-async function exists(path: string): Promise<boolean> {
+async function pathStats(path: string) {
   try {
-    await lstat(path);
-    return true;
+    return await lstat(path);
   } catch (error) {
     if (isRecord(error) && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
-      return false;
+      return undefined;
     }
     throw error;
   }
 }
+async function exists(path: string): Promise<boolean> {
+  return (await pathStats(path)) !== undefined;
+}
+
+function subdirectories(root: string, path: string): string[] {
+  const parts = relative(root, path);
+  let current = root;
+  return parts ? parts.split(sep).map((part) => (current = join(current, part))) : [];
+}
+
+async function hasDirectories(root: string, path: string, strict = false): Promise<boolean> {
+  for (const part of [root, ...subdirectories(root, path)]) {
+    if (!(strict ? await existingDirectory(part) : (await pathStats(part))?.isDirectory())) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function createStorageDirectory(path: string, fileError = 'EEXIST'): Promise<void> {
+  let entry = await pathStats(path);
+  if (!entry) {
+    try {
+      await mkdir(path);
+      return;
+    } catch (error) {
+      if (!isRecord(error) || error.code !== 'EEXIST') {
+        throw error;
+      }
+      entry = await lstat(path);
+    }
+  }
+  if (!entry.isDirectory()) {
+    const error = notDirectoryError(path);
+    // createFile は ENOTDIR をパス単位の除外とし、保存領域の作成失敗では従来の EEXIST を返す。
+    throw entry.isFile() ? Object.assign(error, { code: fileError }) : error;
+  }
+}
+
 export class RevisionArchiveStore {
   private readonly pending = new PromiseCache<string>();
   private readonly queue = new SerialQueue();
@@ -75,17 +113,16 @@ export class RevisionArchiveStore {
   initialize(): Promise<void> {
     return this.queue.run(async () => {
       for (const parent of await this.repositories()) {
-        for (const entry of await readdir(parent, { withFileTypes: true })) {
-          const markedRevision = entry.name.endsWith('.complete')
-            ? entry.name.slice(0, -'.complete'.length)
-            : undefined;
-          if (markedRevision && isRevision(markedRevision) && !(await exists(join(parent, markedRevision)))) {
-            await this.remove(join(parent, markedRevision));
-          } else if (
-            entry.name.startsWith('.tmp-') ||
-            (isRevision(entry.name) && !(await exists(join(parent, `${entry.name}.complete`))))
-          ) {
-            await rm(join(parent, entry.name), { recursive: true, force: true });
+        const names = await this.names(parent);
+        for (const name of names) {
+          if (name.startsWith('.tmp-')) {
+            await this.removeTemporary(join(parent, name));
+          }
+        }
+        for (const path of this.revisions(parent, names)) {
+          const pair = await this.storedPair(path);
+          if (pair && (!pair.marker?.isFile() || !pair.destination?.isDirectory())) {
+            await this.remove(path);
           }
         }
       }
@@ -105,18 +142,24 @@ export class RevisionArchiveStore {
     );
   }
   private async extract(git: GitClient, rev: string, links: readonly string[]): Promise<string> {
-    await directory(this.root);
+    const storage = dirname(this.root);
+    // VS Code の保存領域がまだない初回だけ、展開ストアの外側に親を作る。
+    if (!(await exists(storage))) {
+      await mkdir(storage, { recursive: true });
+    }
+    await createStorageDirectory(this.root);
     const parent = join(this.root, repositoryId(git.root));
-    await directory(parent);
+    await this.requireDirectory(this.root);
+    await createStorageDirectory(parent);
     const destination = join(parent, rev);
     const marker = `${destination}.complete`;
-    if (await this.valid(destination, git.root)) {
-      const now = new Date(this.now());
-      await utimes(marker, now, now);
+    await this.checkDestination(destination);
+    if ((await this.valid(destination, git.root)) && (await this.touchMarker(destination))) {
       return destination;
     }
     await this.remove(destination);
     const temporary = join(parent, `.tmp-${randomUUID()}`);
+    await this.requireDirectory(parent);
     await mkdir(temporary);
     try {
       const reasons = new Set<string>();
@@ -130,8 +173,11 @@ export class RevisionArchiveStore {
       const entries = await this.plan(git, rev, budget, warnOnce);
       const paths = entries.map(({ path }) => path);
       const bareRoots = archiveBareRoots(paths);
-      const caseInsensitive = await this.caseInsensitive(temporary);
-      const normalizationInsensitive = await this.normalizationInsensitive(temporary);
+      const check = () => this.requireDirectory(temporary);
+      await check();
+      const caseInsensitive = await this.caseInsensitive(temporary, check);
+      await check();
+      const normalizationInsensitive = await this.normalizationInsensitive(temporary, check);
       const collisions = new Set(archivePathCollisions(paths, caseInsensitive, normalizationInsensitive));
       const excluded = archiveExcludedPath([...collisions, ...bareRoots]);
       if (collisions.size) {
@@ -144,7 +190,7 @@ export class RevisionArchiveStore {
       // 中身を公開せず、Files ビューから参照する履歴のディレクトリ名だけ保つ。
       for (const path of bareRoots) {
         if (path && !collisions.has(path)) {
-          await directory(repoFile(temporary, path));
+          await this.createWorkDirectory(temporary, repoFile(temporary, path));
         }
       }
       const linked = await this.linkPaths(
@@ -158,13 +204,54 @@ export class RevisionArchiveStore {
         warnOnce,
       );
       // 完成した内容だけを公開し、完了情報は排他的に作る。中断時は次回 valid で再展開する。
+      await this.checkDestination(destination);
+      await this.requireDirectory(temporary);
       await rename(temporary, destination);
-      await writeFile(marker, JSON.stringify({ repo: git.root, links: linked }), { flag: 'wx' });
-      const used = new Date(this.now());
-      await utimes(marker, used, used);
+      await this.requireDirectory(destination);
+      const file = await open(marker, 'wx');
+      try {
+        await file.writeFile(JSON.stringify({ repo: git.root, links: linked }));
+        const used = new Date(this.now());
+        await file.utimes(used, used);
+      } finally {
+        await file.close();
+      }
+      await this.requireDirectory(destination);
       return destination;
     } finally {
-      await rm(temporary, { recursive: true, force: true });
+      await this.removeTemporary(temporary);
+    }
+  }
+  private async checkDestination(path: string): Promise<void> {
+    await this.requireDirectory(dirname(path));
+    if ((await pathStats(path))?.isSymbolicLink()) {
+      throw notDirectoryError(path);
+    }
+    const marker = `${path}.complete`;
+    if ((await pathStats(marker))?.isSymbolicLink()) {
+      throw new InvalidArchiveMetadata(`展開の完了情報が不正です: ${marker}`);
+    }
+  }
+  private async requireDirectory(path: string): Promise<void> {
+    // 待機後に再検査し、見つけられる差し替えを増やす。Node の fs はディレクトリを固定して
+    // 操作できないため、検査と次の操作の間の差し替えは防げない。
+    if (!(await hasDirectories(this.root, path, true))) {
+      throw new Error(`展開の保存先が見つかりません: ${path}`);
+    }
+  }
+  private async createWorkDirectory(temporary: string, path: string, parents?: Set<string>): Promise<void> {
+    for (const part of subdirectories(temporary, path)) {
+      if (!parents?.has(part)) {
+        try {
+          await createStorageDirectory(part, 'ENOTDIR');
+        } catch (error) {
+          if (isRecord(error) && error.code === 'ENOENT') {
+            throw new Error(`展開の保存先が見つかりません: ${part}`, { cause: error });
+          }
+          throw error;
+        }
+        parents?.add(part);
+      }
     }
   }
   private async linkPaths(
@@ -190,6 +277,7 @@ export class RevisionArchiveStore {
     const linkCollisions = new Set(
       archivePathCollisions([...paths, ...resolvedLinks], caseInsensitive, normalizationInsensitive),
     );
+    const overlap = '履歴のパスと重複するリンクを除いてリビジョンを展開しました';
     for (const path of resolvedLinks) {
       try {
         const source = repoFile(git.root, path);
@@ -198,22 +286,33 @@ export class RevisionArchiveStore {
           warnOnce('除外対象と衝突するリンクを除いてリビジョンを展開しました');
           continue;
         }
-        if (linkCollisions.has(path) || (await exists(target))) {
-          warnOnce('履歴のパスと重複するリンクを除いてリビジョンを展開しました');
+        if (linkCollisions.has(path)) {
+          warnOnce(overlap);
           continue;
         }
+        await this.requireDirectory(temporary);
         if (await this.blockedParent(temporary, target)) {
           warnOnce('親がファイルのリンクを除いてリビジョンを展開しました');
           continue;
         }
-        if ((await exists(source)) && !(await exists(target))) {
+        if (await exists(target)) {
+          warnOnce(overlap);
+          continue;
+        }
+        if (await exists(source)) {
           const resolvedSource = await realpath(source);
           if (!isWithin(await realpath(git.root), resolvedSource)) {
             warnOnce('リポジトリ外を指すリンクを除いてリビジョンを展開しました');
             continue;
           }
-          await directory(dirname(target));
           const sourceStat = await stat(source);
+          await this.requireDirectory(temporary);
+          await this.createWorkDirectory(temporary, dirname(target));
+          // リンク元の確認や親の作成を待つ間に同名の項目ができることがある。
+          if (await exists(target)) {
+            warnOnce(overlap);
+            continue;
+          }
           // 検証した実体を絶対パスで固定し、Windows のディレクトリは管理者権限が不要な junction にする。
           await symlink(resolvedSource, target, sourceStat.isDirectory() ? 'junction' : 'file');
           linked.push(path);
@@ -260,6 +359,8 @@ export class RevisionArchiveStore {
       [...names].map((name) => (parent ? `${parent}/${name}` : name)).filter((path) => !fixedParents.has(path)),
     );
     const available = new Set<string>();
+    const parents = new PromiseCache<boolean>();
+    await this.requireDirectory(temporary);
     await forEachConcurrent(pending, LINK_PATH_CONCURRENCY, async (path) => {
       try {
         archivePath(path, this.platform);
@@ -274,7 +375,7 @@ export class RevisionArchiveStore {
         }
         const targetParent = dirname(repoFile(temporary, path));
         // 親はリンクをたどらず展開済みの実ディレクトリに限り、元の依存ディレクトリはリンク先も許す。
-        if ((await exists(targetParent)) && (await lstat(targetParent)).isDirectory()) {
+        if (await parents.get(targetParent, () => hasDirectories(temporary, targetParent))) {
           available.add(path);
         }
       } catch (error) {
@@ -308,13 +409,20 @@ export class RevisionArchiveStore {
     excluded: (path: string) => boolean,
     warnOnce: (message: string) => void,
   ): Promise<void> {
+    const parents = new Set<string>();
+    let writing = false;
+    await this.requireDirectory(temporary);
     await git.expandRevision(
       rev,
       async (entry, body) => {
+        if (!writing) {
+          await this.requireDirectory(temporary);
+          writing = true;
+        }
         const name = archivePath(entry.path, this.platform);
         budget.addBytes(entry.size);
         const path = repoFile(temporary, name);
-        const file = await this.createFile(path, entry.executable, warnOnce);
+        const file = await this.createFile(temporary, path, entry.executable, parents, warnOnce);
         if (!file) {
           await body(() => Promise.resolve());
           return;
@@ -333,17 +441,20 @@ export class RevisionArchiveStore {
       entries,
       () => warnOnce('欠けた blob を書き出せなかったため除外してリビジョンを展開しました'),
     );
+    await this.requireDirectory(temporary);
   }
   private async createFile(
+    temporary: string,
     path: string,
     executable: boolean,
+    parents: Set<string>,
     warn: (message: string) => void,
   ): Promise<FileHandle | undefined> {
     try {
-      await directory(dirname(path));
+      await this.createWorkDirectory(temporary, dirname(path), parents);
       return await open(path, 'wx', executable ? 0o777 : 0o666);
     } catch (error) {
-      if (isUnavailablePathError(error)) {
+      if (isUnavailablePathError(error) && !(isRecord(error) && error.code === 'ENOENT')) {
         warn('保存先で利用できないパスを除外してリビジョンを展開しました');
         return undefined;
       }
@@ -380,9 +491,10 @@ export class RevisionArchiveStore {
     return entries;
   }
   private async blockedParent(root: string, path: string): Promise<boolean> {
-    for (let parent = dirname(path); parent !== root; parent = dirname(parent)) {
-      if (await exists(parent)) {
-        return !(await lstat(parent)).isDirectory();
+    for (const parent of subdirectories(root, dirname(path))) {
+      const entry = await pathStats(parent);
+      if (!entry || !entry.isDirectory()) {
+        return entry !== undefined;
       }
     }
     return false;
@@ -393,7 +505,7 @@ export class RevisionArchiveStore {
   }
   async valid(root: string, repo: string): Promise<boolean> {
     try {
-      return (await lstat(root)).isDirectory() && (await this.metadata(root)).repo === repo;
+      return (await this.metadata(root)).repo === repo;
     } catch (error) {
       if (
         error instanceof SyntaxError ||
@@ -406,7 +518,12 @@ export class RevisionArchiveStore {
     }
   }
   private async metadata(root: string): Promise<{ repo: string; links: string[] }> {
-    const value: unknown = JSON.parse(await readFile(`${root}.complete`, 'utf8'));
+    // 別インスタンスで作った展開も、保存ルートから階層を確認して読める。
+    const marker = `${root}.complete`;
+    if (!(await hasDirectories(dirname(dirname(root)), root)) || !(await pathStats(marker))?.isFile()) {
+      throw new InvalidArchiveMetadata('展開の完了情報が不正です');
+    }
+    const value: unknown = JSON.parse(await readFile(marker, 'utf8'));
     if (!isRecord(value) || typeof value.repo !== 'string' || !Array.isArray(value.links)) {
       throw new InvalidArchiveMetadata('展開の完了情報が不正です');
     }
@@ -423,12 +540,61 @@ export class RevisionArchiveStore {
     return (await this.metadata(root)).links;
   }
   private async repositories(): Promise<string[]> {
-    if (!(await exists(this.root))) {
+    return (await this.names(this.root))
+      .filter((name) => /^[a-f0-9]{64}$/.test(name))
+      .map((name) => join(this.root, name));
+  }
+  private async names(path: string): Promise<string[]> {
+    if (!(await existingDirectory(this.root)) || (path !== this.root && !(await pathStats(path))?.isDirectory())) {
       return [];
     }
-    return (await readdir(this.root, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name))
-      .map((entry) => join(this.root, entry.name));
+    try {
+      return await readdir(path);
+    } catch (error) {
+      if (isRecord(error) && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
+        // リポジトリの場所が消えた場合は空として続けるが、保存ルートがリンクやファイルに変われば失敗させる。
+        await existingDirectory(this.root);
+        return [];
+      }
+      throw error;
+    }
+  }
+  private revisions(parent: string, names: readonly string[]): Set<string> {
+    const revisions = new Set<string>();
+    for (const name of names) {
+      const rev = name.endsWith('.complete') ? name.slice(0, -'.complete'.length) : name;
+      if (isRevision(rev)) {
+        revisions.add(join(parent, rev));
+      }
+    }
+    return revisions;
+  }
+  private async storedPair(path: string, includeLinks = false) {
+    if (!(await hasDirectories(this.root, dirname(path)))) {
+      return undefined;
+    }
+    const destination = await pathStats(path);
+    const marker = await pathStats(`${path}.complete`);
+    if (!includeLinks && (destination?.isSymbolicLink() || marker?.isSymbolicLink())) {
+      return undefined;
+    }
+    return { destination, marker };
+  }
+  private async touchMarker(path: string): Promise<boolean> {
+    const now = new Date(this.now());
+    const pair = await this.storedPair(path);
+    if (!pair?.destination?.isDirectory() || !pair.marker?.isFile()) {
+      return false;
+    }
+    try {
+      await utimes(`${path}.complete`, now, now);
+      return true;
+    } catch (error) {
+      if (isRecord(error) && error.code === 'ENOENT') {
+        return false;
+      }
+      throw error;
+    }
   }
   prune(maxCount: number, pinned: ReadonlySet<string>, leased: () => boolean = () => false): Promise<string[]> {
     return this.queue.run(async () => {
@@ -438,40 +604,62 @@ export class RevisionArchiveStore {
       const removed: string[] = [];
       for (const parent of await this.repositories()) {
         const entries = [];
-        for (const entry of await readdir(parent)) {
-          if (isRevision(entry) && (await exists(join(parent, `${entry}.complete`)))) {
+        for (const name of await this.names(parent)) {
+          if (!isRevision(name)) {
+            continue;
+          }
+          const path = join(parent, name);
+          const pair = await this.storedPair(path);
+          if (pair?.destination?.isDirectory() && pair.marker?.isFile()) {
             // 開いていたリビジョンを、タブを閉じた直後の LRU で最古として消さない。
-            if (pinned.has(join(parent, entry))) {
-              const now = new Date(this.now());
-              await utimes(join(parent, `${entry}.complete`), now, now);
+            if (pinned.has(path) && !(await this.touchMarker(path))) {
+              continue;
             }
-            entries.push({
-              key: join(parent, entry),
-              lastUsed: (await lstat(join(parent, `${entry}.complete`))).mtimeMs,
-            });
+            entries.push({ key: path, lastUsed: pair.marker.mtimeMs });
           }
         }
         for (const path of archiveEvictions(entries, maxCount, pinned)) {
-          await this.remove(path);
-          removed.push(path);
+          if (await this.remove(path, 'prune')) {
+            removed.push(path);
+          }
         }
       }
       return removed;
     });
   }
-  private async remove(path: string): Promise<void> {
+  private async removeTemporary(path: string): Promise<void> {
+    if (!(await hasDirectories(this.root, dirname(path)))) {
+      return;
+    }
+    const entry = await pathStats(path);
+    if (entry && !entry.isSymbolicLink()) {
+      await rm(path, { recursive: true, force: true });
+    }
+  }
+  private async remove(path: string, mode: 'recover' | 'prune' | 'clear' = 'recover'): Promise<boolean> {
+    const completeOnly = mode === 'prune';
+    const includeLinks = mode === 'clear';
+    const pair = await this.storedPair(path, includeLinks);
+    if (!pair || (completeOnly && (!pair.destination?.isDirectory() || !pair.marker?.isFile()))) {
+      return false;
+    }
     // 中断しても完成済みと誤認されないよう、内容より先に完了情報を外す。
-    await rm(`${path}.complete`, { force: true });
-    await rm(path, { recursive: true, force: true });
+    const { marker } = pair;
+    if (marker) {
+      await rm(`${path}.complete`, { recursive: marker.isDirectory(), force: true });
+    }
+    const destination = (await this.storedPair(path, includeLinks))?.destination;
+    if (destination && (!completeOnly || destination.isDirectory())) {
+      await rm(path, { recursive: destination.isDirectory(), force: true });
+      return true;
+    }
+    return false;
   }
   clear(): Promise<void> {
     return this.queue.run(async () => {
       for (const parent of await this.repositories()) {
-        for (const entry of await readdir(parent)) {
-          const rev = entry.endsWith('.complete') ? entry.slice(0, -'.complete'.length) : entry;
-          if (isRevision(rev)) {
-            await this.remove(join(parent, rev));
-          }
+        for (const path of this.revisions(parent, await this.names(parent))) {
+          await this.remove(path, 'clear');
         }
       }
     });

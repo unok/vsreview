@@ -140,7 +140,7 @@ describe('extension', () => {
       await waitFor(async () => expect(await api.filesTree.getChildren()).toHaveLength(2));
       expect((await api.resolveDocumentRef(left))?.commit.hash).toBe(target.commit.hash);
       expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
-        expect.stringContaining(`ENOTDIR: not a directory, scandir '${join(storage, 'revisionArchives')}'`),
+        expect.stringContaining(`保存先がディレクトリではありません: ${join(storage, 'revisionArchives')}`),
       );
       const contextsBefore = commands.executeCommand.mock.calls.filter(([name]) => name === 'setContext').length;
       tabsChanged.fire(undefined);
