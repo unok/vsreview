@@ -12,25 +12,26 @@ export interface RepositoryPermissionOptions<T extends unknown[]> {
 // リポジトリ単位の確認の回答をワークスペースに保存する。閉じた確認は記録せず、次の要求で再表示する。
 export class RepositoryPermissions<T extends unknown[]> {
   private generation = 0;
-  private resetting: Promise<void> = Promise.resolve();
   private readonly writes = new SerialQueue();
   private readonly pending = new PromiseCache<boolean>();
+  // 削除失敗は呼び出し元に返して通知する。同じインスタンスでリセットをやり直して消せるが、
+  // 先に再起動すると削除に失敗した回答が再び有効になりうる。
+  private readonly remainingResetKeys = new Set<string>();
   constructor(
     private readonly state: vscode.Memento,
     private readonly options: RepositoryPermissionOptions<T>,
   ) {}
   async allowed(repo: string, ...args: T): Promise<boolean> {
-    await this.resetting;
     const key = this.options.key(repo, ...args);
     const generation = this.generation;
     return this.pending.get(key, async () => {
-      // PromiseCache に登録した後、finally で削除する。保存済みの値もキャッシュし続けない。
-      await Promise.resolve();
       try {
+        // この await で中断する間に PromiseCache への登録が済み、finally の削除が先行しない。
+        const saved = await this.readAnswer(key, generation);
         if (generation !== this.generation) {
-          return false;
+          // リセット後に同じキーの要求が始まっていれば、その確認を共有する。
+          return await this.allowed(repo, ...args);
         }
-        const saved = this.state.get<unknown>(key);
         if (typeof saved === 'boolean') {
           return saved;
         }
@@ -44,6 +45,7 @@ export class RepositoryPermissions<T extends unknown[]> {
           return false;
         }
         if (generation !== this.generation) {
+          // リセット前に出した確認への回答なので破棄し、この要求では保存も再確認もしない。
           return false;
         }
         const allowed = answer === this.options.allow;
@@ -52,6 +54,7 @@ export class RepositoryPermissions<T extends unknown[]> {
             return false;
           }
           await this.state.update(key, allowed);
+          this.remainingResetKeys.delete(key);
           return generation === this.generation && allowed;
         });
       } finally {
@@ -64,19 +67,38 @@ export class RepositoryPermissions<T extends unknown[]> {
   }
   // 保存済みの回答が拒否かを返す。確認は表示しない。
   async denied(repo: string, ...args: T): Promise<boolean> {
-    await this.resetting;
-    return this.state.get<unknown>(this.options.key(repo, ...args)) === false;
+    const key = this.options.key(repo, ...args);
+    while (true) {
+      const generation = this.generation;
+      const saved = await this.readAnswer(key, generation);
+      if (generation === this.generation) {
+        return saved === false;
+      }
+    }
+  }
+  private readAnswer(key: string, generation: number): Promise<unknown> {
+    // 先に登録されたリセットの削除後に読む。キューを待つ間のリセットはここで検出し、
+    // 読み取り後に登録されたリセットは呼び出し側で検出する。
+    return this.writes.run(() =>
+      Promise.resolve(
+        generation === this.generation && !this.remainingResetKeys.has(key) ? this.state.get<unknown>(key) : undefined,
+      ),
+    );
   }
   reset(): Promise<void> {
     this.generation++;
     this.pending.clear();
-    this.resetting = this.writes.run(async () => {
+    return this.writes.run(async () => {
+      // 削除の永続化だけが失敗したキーは keys() に現れないため、消し残しも再試行する。
       for (const key of this.state.keys()) {
         if (key.startsWith(this.options.prefix)) {
-          await this.state.update(key, undefined);
+          this.remainingResetKeys.add(key);
         }
       }
+      for (const key of this.remainingResetKeys) {
+        await this.state.update(key, undefined);
+        this.remainingResetKeys.delete(key);
+      }
     });
-    return this.resetting;
   }
 }
