@@ -729,7 +729,7 @@ describe('extension', () => {
         'VSReview: 保存されたレビューコメントの形式が不正です。保存内容を保護するため読み込みを中止しました',
       );
     });
-    it('起動・対象切り替え・打鍵・設定変更・フォルダー削除を公開イベントで確かめる', async () => {
+    it('起動・対象切り替え・打鍵・設定変更・フォルダ削除を公開イベントで確かめる', async () => {
       const { directory } = await repository();
       await writeFile(join(directory, 'file'), 'one');
       await commitAll(directory, 'one');

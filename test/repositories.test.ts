@@ -8,7 +8,7 @@ import { GitClient, GitError, isNotRepository, runGit } from '../src/git/client'
 import { window, Uri } from './vscodeMock';
 
 describe('repositories', () => {
-  it('Git管理外は通知せず、サブフォルダーは同じ正規ルートへまとめる', async () => {
+  it('Git管理外は通知せず、サブフォルダは同じ正規ルートへまとめる', async () => {
     const { directory } = await repository();
     const nested = join(directory, 'nested');
     await mkdir(nested);

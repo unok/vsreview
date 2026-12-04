@@ -9,3 +9,4 @@ coverage/
 !.takt/steps/
 !.takt/facets/
 pnpm-lock.yaml
+.multi-review/
