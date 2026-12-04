@@ -7,6 +7,7 @@ import {
   unexpectedGh,
   registerPullRequestsTree,
   disposeAfter,
+  deferred,
   waitFor,
   ASYNC_TEST_TIMEOUT_MS,
   workspaceFolder,
@@ -420,7 +421,7 @@ describe('commands', () => {
     }
   });
   describe('レビューコマンド', () => {
-    it('コマンド入口は不正引数を拒否し、検出済み差分へのコメントだけ保存する', async () => {
+    async function setupRangeCommentCommands() {
       const { directory, git } = await repository();
       await writeFile(join(directory, 'file'), 'one');
       await commitAll(directory, 'one');
@@ -431,11 +432,13 @@ describe('commands', () => {
         parent: await git.parent(commit),
         file: { path: 'file', status: 'A' as const },
       };
-      const access = await accessFor(directory);
+      const access = await accessFor(directory, () => git);
       const documents = reviewDocuments(access);
       const state = new MemoryState();
-      const comments = new ReviewComments(state, () => {}, documents, access, { review: () => undefined });
+      const changed = vi.fn();
+      const comments = new ReviewComments(state, changed, documents, access, { review: () => undefined });
       disposeAfter(comments);
+      await comments.refresh();
       const commits = new CommitsTree(() => comments.all, access, new ChangedFiles(access));
       disposeAfter(commits);
       const rewritten = new RewrittenComments(() => rewrittenTargets(comments.all, documents), access, {
@@ -443,6 +446,9 @@ describe('commands', () => {
       });
       disposeAfter(rewritten);
       const context = extensionContext();
+      context.subscriptions.push(
+        workspace.registerTextDocumentContentProvider('vsreview', new RevisionProvider(access)),
+      );
       const filesTree = FilesTree.register(
         documents,
         access,
@@ -479,10 +485,19 @@ describe('commands', () => {
           archiveLease,
         ),
       });
+      return { git, target, documents, state, comments, changed, access };
+    }
+
+    function rangeThread(uri: vscode.Uri): vscode.CommentThread {
+      return controller.createCommentThread(uri, new Range(0, 0, 0, 1) as vscode.Range, []);
+    }
+
+    it('コマンド入口は不正引数を拒否し、検出済み差分へのコメントだけ保存する', async () => {
+      const { target, state, comments, access } = await setupRangeCommentCommands();
       await commands.executeCommand('vsreview.openDiff', { ...target, repo: '/outside' });
       expect(commands.executeCommand.mock.calls.some((args) => args[0] === 'vscode.diff')).toBe(false);
       await commands.executeCommand('vsreview.copyHash', { ...target, kind: 'commit' });
-      expect(env.clipboard.writeText).toHaveBeenCalledWith(commit.hash);
+      expect(env.clipboard.writeText).toHaveBeenCalledWith(target.commit.hash);
       for (const value of [null, {}, 'bad']) {
         await commands.executeCommand('vsreview.copyHash', value);
         await commands.executeCommand('vsreview.addRangeComment', value);
@@ -496,25 +511,25 @@ describe('commands', () => {
       const uri = revisionUri(target, 'new');
       const doc = textDocument(uri, await new RevisionProvider(access).provideTextDocumentContent(uri));
       docs.push(doc);
-      const thread = controller.createCommentThread(uri, new Range(0, 0, 0, 1) as vscode.Range, []);
-      const outside = controller.createCommentThread(
-        revisionUri({ ...target, repo: '/outside' }, 'new'),
-        new Range(0, 0, 0, 1) as vscode.Range,
-        [],
-      );
+      const thread = rangeThread(uri);
+      const outside = rangeThread(revisionUri({ ...target, repo: '/outside' }, 'new'));
       for (const [index, command] of ['vsreview.addRangeComment', 'vsreview.addRangeQuestion'].entries()) {
-        await commands.executeCommand(command, { thread: outside, text: '保存不可' });
+        await expect(commands.executeCommand(command, { thread: outside, text: '保存不可' })).rejects.toThrow(
+          'この文書にはコメントを追加できません',
+        );
         expect(window.showErrorMessage).toHaveBeenCalledTimes(index + 1);
         expect(window.showErrorMessage).toHaveBeenNthCalledWith(
           index + 1,
           'VSReview: この文書にはコメントを追加できません',
         );
       }
+      expect(disposedThreads.has(outside)).toBe(false);
       expect(comments.all).toEqual([]);
       expect(state.writes).toEqual([]);
-      await commands.executeCommand('vsreview.addRangeComment', { thread, text: '修正してください' });
-      expect(comments.all[0]).toMatchObject({ body: '修正してください', purpose: 'fix' });
+      await commands.executeCommand('vsreview.addRangeComment', { thread, text: '  境界値を追加してください  ' });
+      expect(comments.all[0]).toMatchObject({ body: '  境界値を追加してください  ', purpose: 'fix' });
       expect(state.writes).toHaveLength(1);
+      expect(disposedThreads.has(thread)).toBe(true);
       const saved = comments.all[0]!;
       await commands.executeCommand('vsreview.openComment', saved);
       expect(commands.executeCommand.mock.calls.some((args) => args[0] === 'vscode.diff')).toBe(true);
@@ -523,6 +538,12 @@ describe('commands', () => {
       expect(active?.comments[0]?.mode).toBe(CommentMode.Editing);
       await commands.executeCommand('vsreview.cancelEdit', saved);
       expect(active?.comments[0]?.mode).toBe(CommentMode.Preview);
+      state.fail = true;
+      await expect(
+        commands.executeCommand('vsreview.saveComment', { id: saved.id, body: '失敗する編集' }),
+      ).resolves.toBeUndefined();
+      expect(window.showErrorMessage).toHaveBeenLastCalledWith('VSReview: disk full');
+      expect(comments.all[0]?.body).toBe('  境界値を追加してください  ');
       await commands.executeCommand('vsreview.saveComment', { id: saved.id, body: 'saved through command' });
       expect(comments.all[0]?.body).toBe('saved through command');
       await commands.executeCommand('vsreview.toggleResolved', { kind: 'comment', comment: saved });
@@ -531,12 +552,12 @@ describe('commands', () => {
       expect(comments.all[0]).toMatchObject({ purpose: 'question', resolved: true });
       await commands.executeCommand('vsreview.deleteComment', { kind: 'comment', comment: saved });
       expect(comments.all).toEqual([]);
-      const questionThread = controller.createCommentThread(uri, new Range(0, 0, 0, 1) as vscode.Range, []);
+      const questionThread = rangeThread(uri);
       const writesBeforeQuestion = state.writes.length;
-      await commands.executeCommand('vsreview.addRangeQuestion', { thread: questionThread, text: '根拠は何ですか' });
+      await commands.executeCommand('vsreview.addRangeQuestion', { thread: questionThread, text: '根拠は何ですか？' });
       expect(comments.all).toHaveLength(1);
       expect(comments.all[0]).toMatchObject({
-        body: '根拠は何ですか',
+        body: '根拠は何ですか？',
         purpose: 'question',
         side: 'new',
         startLine: 1,
@@ -551,6 +572,191 @@ describe('commands', () => {
       warning.mockResolvedValueOnce('全削除');
       await commands.executeCommand('vsreview.clearComments');
       expect(comments.all).toEqual([]);
+    });
+
+    it('空の本文や範囲のない引数は文書を開かず正常終了する', async () => {
+      const { target, state, comments } = await setupRangeCommentCommands();
+      const uri = revisionUri(target, 'new');
+      const thread = rangeThread(uri);
+      const open = vi.spyOn(workspace, 'openTextDocument');
+      for (const argument of [
+        null,
+        { text: '質問' },
+        { thread: { uri }, text: '質問' },
+        { thread, text: '' },
+        { thread, text: ' \t\n' },
+      ]) {
+        await expect(commands.executeCommand('vsreview.addRangeQuestion', argument)).resolves.toBeUndefined();
+      }
+      expect(open).not.toHaveBeenCalled();
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+      expect(disposedThreads.has(thread)).toBe(false);
+      expect(comments.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+    });
+
+    it('パッチ取得中に比較が変わると通知して失敗し、書き込まない', async () => {
+      const { git, target, state, comments } = await setupRangeCommentCommands();
+      await commitAll(target.repo, '別の比較', { amend: true });
+      const next = { ...target, commit: (await git.log(0, 1))[0]! };
+      const uri = Uri.file(join(target.repo, 'file')) as vscode.Uri;
+      docs.push(textDocument(uri, 'one'));
+      activateTab(new TabInputTextDiff(revisionUri(target, 'old'), uri));
+      const patch = git.patch.bind(git);
+      vi.spyOn(git, 'patch').mockImplementationOnce(async (...args) => {
+        const result = await patch(...args);
+        activateTab(new TabInputTextDiff(revisionUri(next, 'old'), uri));
+        return result;
+      });
+      const thread = rangeThread(uri);
+      await expect(
+        commands.executeCommand('vsreview.addRangeComment', { thread, text: '元の比較への指摘' }),
+      ).rejects.toThrow('レビュー対象が変わりました。差分を開き直してください');
+      expect(window.showErrorMessage.mock.calls).toEqual([
+        ['VSReview: レビュー対象が変わりました。差分を開き直してください'],
+      ]);
+      expect(comments.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+      expect(disposedThreads.has(thread)).toBe(false);
+    });
+
+    it('書き込みに失敗したスレッドは押し直せ、成功後の再送は無視する', async () => {
+      const { target, state, comments } = await setupRangeCommentCommands();
+      const thread = rangeThread(revisionUri(target, 'new'));
+      const reply = { thread, text: '修正前の本文' };
+      state.fail = true;
+      await expect(commands.executeCommand('vsreview.addRangeQuestion', reply)).rejects.toThrow('disk full');
+      expect(window.showErrorMessage.mock.calls).toEqual([['VSReview: disk full']]);
+      expect(comments.all).toEqual([]);
+      expect(state.writes).toEqual([]);
+      expect(disposedThreads.has(thread)).toBe(false);
+      await expect(
+        commands.executeCommand('vsreview.addRangeQuestion', { thread, text: '修正後の本文' }),
+      ).resolves.toBeUndefined();
+      await expect(commands.executeCommand('vsreview.addRangeComment', reply)).resolves.toBeUndefined();
+      expect(comments.all).toMatchObject([{ body: '修正後の本文', purpose: 'question' }]);
+      expect(state.writes).toMatchObject([{ comments: [{ body: '修正後の本文' }] }]);
+      expect(disposedThreads.has(thread)).toBe(true);
+    });
+
+    it.each([
+      ['addRangeComment', 'fix', '後の本文'],
+      ['addRangeQuestion', 'question', '後の本文'],
+      ['addRangeQuestion', 'question', ' \t\n'],
+    ] as const)(
+      '%s の処理中に同じ欄から再送しても先の本文と種別だけ保存する (%j, %j)',
+      async (command, purpose, text) => {
+        const { git, target, state, comments } = await setupRangeCommentCommands();
+        const patch = deferred<string>();
+        const entered = deferred<void>();
+        vi.spyOn(git, 'patch').mockImplementationOnce(() => {
+          entered.resolve();
+          return patch.promise;
+        });
+        const thread = rangeThread(revisionUri(target, 'new'));
+        const first = commands.executeCommand(`vsreview.${command}`, { thread, text: '最初の本文' });
+        await entered.promise;
+        const second = commands.executeCommand('vsreview.addRangeComment', { thread, text });
+        const whileSaving = await Promise.race([second, new Promise((resolve) => setImmediate(resolve, '処理中'))]);
+        patch.resolve('');
+        await expect(Promise.all([first, second])).resolves.toEqual([undefined, undefined]);
+        expect(whileSaving).toBe('処理中');
+        expect(comments.all).toMatchObject([{ body: '最初の本文', purpose }]);
+        expect(state.writes).toHaveLength(1);
+        expect(disposedThreads.has(thread)).toBe(true);
+        expect(window.showErrorMessage).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['後の本文', '', ' \t\n'])(
+      '同じ欄から %j を再送したときに先の Git 処理が失敗すると両方が失敗し、通知は1件',
+      async (text) => {
+        const { git, target, state, comments } = await setupRangeCommentCommands();
+        const patch = deferred<string>();
+        const entered = deferred<void>();
+        vi.spyOn(git, 'patch').mockImplementationOnce(() => {
+          entered.resolve();
+          return patch.promise;
+        });
+        const thread = rangeThread(revisionUri(target, 'new'));
+        const first = commands.executeCommand('vsreview.addRangeComment', { thread, text: '最初の本文' });
+        await entered.promise;
+        const second = commands.executeCommand('vsreview.addRangeQuestion', { thread, text });
+        const results = Promise.allSettled([first, second]);
+        patch.reject(new Error('git diff: patch failed'));
+        expect(await results).toEqual([
+          { status: 'rejected', reason: new Error('git diff: patch failed') },
+          { status: 'rejected', reason: new Error('git diff: patch failed') },
+        ]);
+        expect(window.showErrorMessage.mock.calls).toEqual([['VSReview: git diff: patch failed']]);
+        expect(comments.all).toEqual([]);
+        expect(state.writes).toEqual([]);
+        expect(disposedThreads.has(thread)).toBe(false);
+      },
+    );
+
+    it('別のスレッドは同文でも保存し、同時に進めた解決状態も保持する', async () => {
+      const { target, state, comments } = await setupRangeCommentCommands();
+      const uri = revisionUri(target, 'new');
+      await commands.executeCommand('vsreview.addRangeComment', { thread: rangeThread(uri), text: '既存' });
+      const [saved] = comments.all;
+      await Promise.all([
+        commands.executeCommand('vsreview.addRangeComment', { thread: rangeThread(uri), text: '同じ本文' }),
+        commands.executeCommand('vsreview.addRangeComment', { thread: rangeThread(uri), text: '同じ本文' }),
+        commands.executeCommand('vsreview.toggleResolved', saved),
+      ]);
+      expect(comments.all).toMatchObject([
+        { body: '既存', resolved: true },
+        { body: '同じ本文', resolved: false },
+        { body: '同じ本文', resolved: false },
+      ]);
+      expect(new Set(comments.all.map(({ id }) => id)).size).toBe(3);
+      expect(state.writes).toHaveLength(4);
+    });
+
+    it.each(['render', 'changed'] as const)('%s が書き込み後に失敗しても正常終了し、重複保存しない', async (phase) => {
+      const { target, state, comments, documents, changed } = await setupRangeCommentCommands();
+      const uri = revisionUri(target, 'new');
+      const failureMessage = phase === 'render' ? 'スレッドの描画失敗' : '一覧の更新失敗';
+      if (phase === 'render') {
+        const update = state.update.bind(state);
+        vi.spyOn(state, 'update').mockImplementationOnce(async (key, value) => {
+          await update(key, value);
+          vi.spyOn(documents, 'openDiffs').mockRejectedValueOnce(new Error(failureMessage));
+        });
+      } else {
+        changed.mockImplementationOnce(() => {
+          throw new Error(failureMessage);
+        });
+      }
+      const thread = rangeThread(uri);
+      const reply = { thread, text: '保存済みの本文' };
+      await expect(commands.executeCommand('vsreview.addRangeComment', reply)).resolves.toBeUndefined();
+      expect(disposedThreads.has(thread)).toBe(true);
+      expect(window.showErrorMessage.mock.calls).toEqual([[`VSReview: ${failureMessage}`]]);
+      expect(changed).toHaveBeenCalledTimes(1);
+      await expect(commands.executeCommand('vsreview.addRangeQuestion', reply)).resolves.toBeUndefined();
+      expect(comments.all).toMatchObject([{ body: '保存済みの本文', purpose: 'fix' }]);
+      expect(state.writes).toHaveLength(1);
+    });
+
+    it('保存後に入力欄を閉じられなくても通知して正常終了し、再送では書き込まない', async () => {
+      const { target, state, comments } = await setupRangeCommentCommands();
+      const thread = rangeThread(revisionUri(target, 'new'));
+      vi.spyOn(thread, 'dispose').mockImplementation(() => {
+        throw new Error('入力欄を閉じられませんでした');
+      });
+      await expect(
+        commands.executeCommand('vsreview.addRangeComment', { thread, text: '最初の本文' }),
+      ).resolves.toBeUndefined();
+      expect(comments.all).toMatchObject([{ body: '最初の本文', purpose: 'fix' }]);
+      expect(state.writes).toHaveLength(1);
+      expect(window.showErrorMessage.mock.calls).toEqual([['VSReview: 入力欄を閉じられませんでした']]);
+      await expect(
+        commands.executeCommand('vsreview.addRangeQuestion', { thread, text: '後の本文' }),
+      ).resolves.toBeUndefined();
+      expect(state.writes).toHaveLength(1);
+      expect(window.showErrorMessage.mock.calls).toEqual([['VSReview: 入力欄を閉じられませんでした']]);
     });
     it.each(['markdown', 'json'] as const)(
       '対話引数の種別を保持し、ビューのボタンは全種別を出す: %s',
@@ -660,6 +866,23 @@ describe('commands', () => {
       registerCommand(context, 'asyncFailure', () => Promise.reject(new Error('async failure')));
       await commands.executeCommand('vsreview.asyncFailure');
       expect(window.showErrorMessage).toHaveBeenCalledWith('VSReview: async failure');
+    });
+
+    it('propagateError を指定したコマンドは同期・非同期エラーを返し、通知は呼び出し先に委ねる', async () => {
+      const context = extensionContext();
+      const failure = new Error('failure');
+      registerCommand(
+        context,
+        'failure',
+        () => {
+          throw failure;
+        },
+        { propagateError: true },
+      );
+      registerCommand(context, 'asyncFailure', () => Promise.reject(failure), { propagateError: true });
+      await expect(commands.executeCommand('vsreview.failure')).rejects.toBe(failure);
+      await expect(commands.executeCommand('vsreview.asyncFailure')).rejects.toBe(failure);
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
     });
 
     it('選択0件・1件・複数件・キャンセル・選択先の除去を扱う', async () => {

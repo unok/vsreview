@@ -49,6 +49,25 @@ git('remote', 'add', 'origin', origin);
 git('push', 'origin', 'main', 'HEAD:refs/pull/12/head');
 const fakeBin = join(scratch, 'bin');
 await mkdir(fakeBin);
+const fakeGit = join(fakeBin, 'git');
+const commentPatchFailure = join(scratch, 'comment-patch-failure');
+await writeFile(
+  fakeGit,
+  `#!/bin/sh
+# src/git/client.ts の GitClient.patch が組み立てる git diff の引数順に合わせる。
+case "$*" in
+  *" diff --no-color --no-ext-diff --no-textconv --unified="*)
+    if [ -f "$VSREVIEW_E2E_COMMENT_PATCH_FAILURE" ]; then
+      rm -- "$VSREVIEW_E2E_COMMENT_PATCH_FAILURE" || exit 1
+      echo 'E2E comment patch failed' >&2
+      exit 1
+    fi
+    ;;
+esac
+exec "$VSREVIEW_E2E_REAL_GIT" "$@"
+`,
+);
+await chmod(fakeGit, 0o755);
 const fakeGh = join(fakeBin, 'gh');
 const pullRequest = {
   number: 12,
@@ -166,6 +185,8 @@ try {
     ...process.env,
     PATH: `${fakeBin}:${process.env.PATH}`,
     DISPLAY: `:${display}`,
+    VSREVIEW_E2E_REAL_GIT: gitExecutable(),
+    VSREVIEW_E2E_COMMENT_PATCH_FAILURE: commentPatchFailure,
     VSREVIEW_E2E_CLAUDE: fakeClaude,
     VSREVIEW_E2E_CLAUDE_LOG: join(scratch, 'claude.json'),
     VSREVIEW_E2E_PULL_REQUEST: JSON.stringify(pullRequest),

@@ -95,7 +95,11 @@ export function registerReviewCommands(
   },
 ): void {
   const { documents, filesTree, diff, comments, commitsTree, rewritten, access } = app;
-  const command = (name: string, fn: (...args: unknown[]) => unknown): void => registerCommand(context, name, fn);
+  const command = (
+    name: string,
+    fn: (...args: unknown[]) => unknown,
+    options?: Parameters<typeof registerCommand>[3],
+  ): void => registerCommand(context, name, fn, options);
   command('clearRevisionArchives', () => app.archives.clear());
   command('resetRevisionArchivePermissions', () => app.archives.resetPermissions());
   command('openRevisionFile', (arg) => filesTree.open(arg));
@@ -165,8 +169,11 @@ export function registerReviewCommands(
       selection: new vscode.Range(target.position, target.position),
     });
   });
-  command('addRangeComment', (arg) => comments.addRangeComment(arg, 'fix'));
-  command('addRangeQuestion', (arg) => comments.addRangeComment(arg, 'question'));
+  // VS Code はコマンドが正常終了すると入力欄を空にする。
+  command('addRangeComment', (arg) => comments.addRangeComment(arg, 'fix'), { propagateError: true });
+  command('addRangeQuestion', (arg) => comments.addRangeComment(arg, 'question'), {
+    propagateError: true,
+  });
   command('editComment', (arg) => comments.edit(arg));
   command('saveComment', (arg) => comments.save(arg));
   command('cancelEdit', (arg) => comments.cancelEdit(arg));

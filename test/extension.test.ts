@@ -751,7 +751,8 @@ describe('extension', () => {
       );
       const actual = await workspace.openTextDocument(Uri.file(join(directory, 'file')) as vscode.Uri);
       activateTab(new TabInputTextDiff(revisionUri(target, 'old'), actual.uri));
-      const thread = controller.createCommentThread(actual.uri, new Range(0, 0, 0, 1) as vscode.Range, []);
+      const rangeThread = () => controller.createCommentThread(actual.uri, new Range(0, 0, 0, 1) as vscode.Range, []);
+      const thread = rangeThread();
       const view = window.createTreeView.mock.calls.find(([id]) => id === 'vsreview.comments')![1].treeDataProvider;
       const rerendered = vi.fn();
       view.onDidChangeTreeData!(rerendered);
@@ -768,12 +769,13 @@ describe('extension', () => {
       await waitFor(() => expect(rerendered).toHaveBeenCalled());
       expect(countsChanged).toHaveBeenCalled();
       expect(api.commitsTree.getTreeItem(target).description).toBe('');
-      await api.comments.addRangeComment({ thread, text: 'saved comment' });
+      const newThread = rangeThread();
+      await api.comments.addRangeComment({ thread: newThread, text: 'saved comment' });
       const savedThread = threads.find((item) => item.comments.length && !disposedThreads.has(item))!;
       await api.comments.edit(savedThread);
       const provider = controller.commentingRangeProvider!;
       expect(await provider.provideCommentingRanges(actual, cancellationToken)).toEqual([new Range(0, 0, 0, 3)]);
-      const draft = controller.createCommentThread(actual.uri, new Range(0, 0, 0, 1) as vscode.Range, []);
+      const draft = rangeThread();
       const created = threads.length;
       const rendering = vi.fn();
       const state = savedThread.state;
