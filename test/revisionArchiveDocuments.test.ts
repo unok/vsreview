@@ -19,6 +19,8 @@ import { RevisionSnapshots } from '../src/ui/revisionSnapshots';
 import * as vscode from 'vscode';
 import { describe, expect, it, vi } from 'vitest';
 import { join, dirname } from 'node:path';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { lstat, readFile, unlink, writeFile, mkdir, symlink, rm, utimes, chmod } from 'node:fs/promises';
 import { RevisionArchives } from '../src/ui/revisionArchives';
 import { ReviewDocuments } from '../src/ui/documents';
@@ -573,12 +575,56 @@ describe('revisionArchiveDocuments', () => {
         ),
       );
     }
-    await rm(`${dirname(first.fsPath)}.complete`);
-    await mkdir(`${dirname(first.fsPath)}.complete`);
-    await utimes(`${dirname(first.fsPath)}.complete`, 1, 1);
+    const marker = `${dirname(first.fsPath)}.complete`;
+    await utimes(marker, 1, 1);
+    const remove = fs.rm.bind(fs);
+    const error = Object.assign(new Error('EIO: 展開の完了情報の削除に失敗'), { code: 'EIO' });
+    const removeMarker = vi
+      .spyOn(fs, 'rm')
+      .mockImplementation((path, options) => (path === marker ? Promise.reject(error) : remove(path, options)));
+    syncBuiltinESMExports();
+    try {
+      globalConfiguration.set('vsreview.revisionArchive.maxCount', 2);
+      expect(await archives.withLease(() => Promise.resolve('opened'))).toBe('opened');
+      await waitFor(() => expect(window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('EIO')));
+    } finally {
+      removeMarker.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect((await lstat(marker)).isFile()).toBe(true);
+    expect((await lstat(dirname(first.fsPath))).isDirectory()).toBe(true);
+  });
+  it('完了情報がリンクやディレクトリの場合は残して正常な LRU 整理を続ける', async () => {
+    const { archives, target } = await fixture();
+    warning.mockResolvedValue('許可');
+    const first = (await archives.uri(revisionRef(target, 'old')))!;
+    const root = dirname(first.fsPath);
+    const marker = `${root}.complete`;
+    await rm(marker);
+    await symlink(first.fsPath, marker, 'file');
+    const sha256HexLength = 64;
+    const paths = ['a', 'b', 'c'].map((letter) => join(dirname(root), letter.repeat(sha256HexLength)));
+    const debris = join(dirname(root), 'd'.repeat(sha256HexLength));
+    await mkdir(debris);
+    await mkdir(`${debris}.complete`);
+    for (const [index, path] of paths.entries()) {
+      await mkdir(path);
+      await writeFile(`${path}.complete`, JSON.stringify({ repo: target.repo, links: [] }));
+      await utimes(`${path}.complete`, index + 1, index + 1);
+    }
     globalConfiguration.set('vsreview.revisionArchive.maxCount', 2);
-    expect(await archives.withLease(() => Promise.resolve('opened'))).toBe('opened');
-    await waitFor(() => expect(window.showErrorMessage).toHaveBeenCalledWith(expect.stringContaining('EISDIR')));
+    await archives.prune([]);
+    await expect(lstat(paths[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(lstat(`${paths[0]!}.complete`)).rejects.toMatchObject({ code: 'ENOENT' });
+    for (const path of paths.slice(1)) {
+      expect((await lstat(path)).isDirectory()).toBe(true);
+      expect((await lstat(`${path}.complete`)).isFile()).toBe(true);
+    }
+    expect((await lstat(debris)).isDirectory()).toBe(true);
+    expect((await lstat(`${debris}.complete`)).isDirectory()).toBe(true);
+    expect((await lstat(root)).isDirectory()).toBe(true);
+    expect((await lstat(marker)).isSymbolicLink()).toBe(true);
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
   });
   it('入れ子と並行のリースが残る間は展開を削除しない', async () => {
     archiveClock();

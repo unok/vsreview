@@ -6,6 +6,33 @@ import { isCaseInsensitiveFilesystem, isNormalizationInsensitiveFilesystem } fro
 import { temporaryDirectory } from './fixtures';
 
 describe('gitPaths', () => {
+  it('作成前と別名の確認前に検査し、その失敗を伝えて検査ファイルを消す', async () => {
+    const directory = await temporaryDirectory();
+    const error = Object.assign(new Error('親が消えた'), { code: 'ENOENT' });
+    const check = vi
+      .fn()
+      .mockImplementationOnce(async () => expect(await fs.readdir(directory)).toEqual([]))
+      .mockImplementationOnce(async () => {
+        expect(await fs.readdir(directory)).toHaveLength(1);
+        throw error;
+      })
+      .mockRejectedValue(new Error('後始末で再検査した'));
+    await expect(isCaseInsensitiveFilesystem(directory, check)).rejects.toBe(error);
+    expect(await fs.readdir(directory)).toEqual([]);
+  });
+  it('検査用ファイルがすでに消えていても検査のエラーを返す', async () => {
+    const directory = await temporaryDirectory();
+    const error = new Error('検査失敗');
+    const check = async () => {
+      const [file] = await fs.readdir(directory);
+      if (file) {
+        await fs.unlink(join(directory, file));
+        throw error;
+      }
+    };
+    await expect(isCaseInsensitiveFilesystem(directory, check)).rejects.toBe(error);
+    expect(await fs.readdir(directory)).toEqual([]);
+  });
   it.each(['EACCES', 'EEXIST'])('検査ファイルの作成失敗 %s を伝える', async (code) => {
     const directory = await temporaryDirectory();
     vi.spyOn(fs, 'writeFile').mockRejectedValue(Object.assign(new Error('probe failed'), { code }));

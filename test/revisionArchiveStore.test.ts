@@ -2,13 +2,355 @@ import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { ARCHIVE_MAX_BYTES } from '../src/core/revisionArchive';
 import { describe, expect, it, vi } from 'vitest';
-import { lstat, mkdir, readFile, readdir, symlink, writeFile, rm, chmod } from 'node:fs/promises';
+import { lstat, mkdir, readFile, readdir, rename, symlink, writeFile, rm, chmod } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { repository, temporaryDirectory, archiveClock } from './fixtures';
 import { commitAll, gitAsAuthor } from './gitFixtures';
 import { GitClient, runGit } from '../src/git/client';
 import { RevisionArchiveStore, LINK_PATH_CONCURRENCY } from '../src/git/revisionArchiveStore';
 import { repositoryId } from '../src/git/repositoryId';
+
+describe('revisionArchiveStore の保存先', () => {
+  async function fixture() {
+    const storage = await temporaryDirectory();
+    const git = new GitClient(join(storage, 'repo'));
+    const store = new RevisionArchiveStore(storage);
+    const rev = 'a'.repeat(40);
+    const root = store.rootFor(git.root, rev);
+    const parent = dirname(root);
+    return { git, store, rev, root, parent, archives: dirname(parent), target: join(storage, 'target') };
+  }
+
+  it('ルートなしから空のリポジトリまで一括処理は保存物を作らない', async () => {
+    const { store, archives, parent } = await fixture();
+    for (const path of [archives, parent, undefined]) {
+      await store.initialize();
+      expect(await store.prune(2, new Set())).toEqual([]);
+      await store.clear();
+      if (path) {
+        await expect(lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+        await mkdir(path);
+      } else {
+        expect(await readdir(parent)).toEqual([]);
+      }
+    }
+  });
+
+  it.each(['ディレクトリへのリンク', 'ファイルへのリンク', '壊れたリンク', '通常ファイル'])(
+    '保存ルートが%sなら一括処理と取得を拒否する',
+    async (kind) => {
+      const { git, store, rev, root, archives, target } = await fixture();
+      const metadata = JSON.stringify({ repo: git.root, links: [] });
+      if (kind === 'ディレクトリへのリンク') {
+        await mkdir(join(target, repositoryId(git.root), rev), { recursive: true });
+        await writeFile(join(target, repositoryId(git.root), `${rev}.complete`), metadata);
+        await symlink(target, archives, 'junction');
+      } else if (kind === '通常ファイル') {
+        await writeFile(archives, 'keep');
+      } else {
+        if (kind === 'ファイルへのリンク') {
+          await writeFile(target, 'keep');
+        }
+        await symlink(target, archives, 'file');
+      }
+      const marker = join(target, repositoryId(git.root), `${rev}.complete`);
+      const before = kind === 'ディレクトリへのリンク' ? (await lstat(marker)).mtimeMs : undefined;
+      for (const run of [
+        () => store.initialize(),
+        () => store.prune(2, new Set()),
+        () => store.clear(),
+        () => store.get(git, rev, []),
+      ]) {
+        await expect(run()).rejects.toThrow('保存先がディレクトリではありません');
+      }
+      if (kind === 'ディレクトリへのリンク') {
+        expect(await store.valid(root, git.root)).toBe(false);
+        await expect(store.links(root)).rejects.toThrow();
+        expect((await readdir(dirname(marker))).sort()).toEqual([rev, `${rev}.complete`]);
+        expect(await readFile(marker, 'utf8')).toBe(metadata);
+        expect((await lstat(marker)).mtimeMs).toBe(before);
+      } else if (kind === '壊れたリンク') {
+        await expect(lstat(target)).rejects.toMatchObject({ code: 'ENOENT' });
+      } else {
+        expect(await readFile(kind === '通常ファイル' ? archives : target, 'utf8')).toBe('keep');
+        if (kind === '通常ファイル') {
+          await expect(store.get(git, rev, [])).rejects.toMatchObject({ code: 'EEXIST' });
+        }
+      }
+      expect((await lstat(archives)).isDirectory()).toBe(false);
+    },
+  );
+
+  it('リポジトリのディレクトリだけがリンクなら完了情報を使わない', async () => {
+    const { git, store, rev, root, parent, archives, target } = await fixture();
+    await mkdir(archives);
+    await mkdir(join(target, rev), { recursive: true });
+    await writeFile(join(target, `${rev}.complete`), JSON.stringify({ repo: git.root, links: [] }));
+    await symlink(target, parent, 'junction');
+    expect(await store.valid(root, git.root)).toBe(false);
+    await expect(store.links(root)).rejects.toThrow();
+    await expect(store.get(git, rev, [])).rejects.toThrow('保存先がディレクトリではありません');
+    const orphan = store.rootFor(join(target, 'other-repo'), rev);
+    await mkdir(orphan, { recursive: true });
+    await store.initialize();
+    expect(await store.prune(0, new Set())).toEqual([]);
+    await store.clear();
+    expect(await readdir(dirname(orphan))).toEqual([]);
+    expect((await lstat(parent)).isSymbolicLink()).toBe(true);
+    expect((await readdir(target)).sort()).toEqual([rev, `${rev}.complete`]);
+    expect(await readFile(join(target, `${rev}.complete`), 'utf8')).toBe(JSON.stringify({ repo: git.root, links: [] }));
+  });
+
+  it.each(['revision', 'temporary', 'marker-link'])(
+    '保存物のリンク %s を起動時や LRU 整理で更新・削除しない',
+    async (kind) => {
+      const { git, store, rev, root, parent, target } = await fixture();
+      await mkdir(parent, { recursive: true });
+      await mkdir(target);
+      const sentinel = join(target, 'sentinel');
+      const metadata = JSON.stringify({ repo: git.root, links: [] });
+      await writeFile(sentinel, metadata);
+      const marker = `${root}.complete`;
+      const temporary = join(parent, '.tmp-link');
+      if (kind === 'revision' || kind === 'temporary') {
+        await symlink(target, kind === 'revision' ? root : temporary, 'junction');
+        if (kind === 'revision') {
+          await writeFile(marker, metadata);
+        }
+      } else {
+        await mkdir(root);
+        await symlink(sentinel, marker, 'file');
+      }
+      const time = (await lstat(sentinel)).mtimeMs;
+      const entries = await readdir(parent);
+      expect(await store.valid(root, git.root)).toBe(false);
+      if (kind !== 'temporary') {
+        await expect(store.links(root)).rejects.toThrow();
+      }
+      if (kind === 'revision') {
+        await expect(store.get(git, rev, [])).rejects.toThrow('保存先がディレクトリではありません');
+      } else if (kind === 'marker-link') {
+        await expect(store.get(git, rev, [])).rejects.toThrow(`展開の完了情報が不正です: ${marker}`);
+      }
+      await store.initialize();
+      expect(await store.prune(0, new Set([root]))).toEqual([]);
+      if (kind === 'temporary') {
+        await store.clear();
+      }
+      expect((await readdir(parent)).sort()).toEqual(entries.sort());
+      expect(await readdir(target)).toEqual(['sentinel']);
+      expect(await readFile(sentinel, 'utf8')).toBe(metadata);
+      expect((await lstat(sentinel)).mtimeMs).toBe(time);
+    },
+  );
+
+  async function debris(root: string) {
+    await mkdir(dirname(root), { recursive: true });
+    await writeFile(root, 'broken revision');
+    await mkdir(`${root}.complete`);
+  }
+
+  it.each(['initialize', 'prune', 'clear'] as const)('%s でリンクでない残骸を扱う', async (method) => {
+    const { store, archives, parent, root, rev } = await fixture();
+    await debris(root);
+    await writeFile(join(parent, '.tmp-file'), 'interrupted');
+    const unrelated = join(archives, repositoryId('/other-repo'));
+    await writeFile(unrelated, 'keep');
+    await store[method](2, new Set());
+    const remaining = method === 'clear' ? ['.tmp-file'] : [];
+    expect((await readdir(parent)).sort()).toEqual(
+      method === 'prune' ? ['.tmp-file', rev, `${rev}.complete`] : remaining,
+    );
+    expect(await readFile(unrelated, 'utf8')).toBe('keep');
+  });
+
+  it('clear は別の展開が使う作業ディレクトリと作業ファイルを残す', async () => {
+    const { store, root, parent } = await fixture();
+    const temporary = join(parent, '.tmp-active');
+    await mkdir(root, { recursive: true });
+    await mkdir(temporary);
+    await writeFile(join(temporary, 'file'), 'active');
+    await writeFile(join(parent, '.tmp-file'), 'interrupted');
+    await store.clear();
+    expect((await readdir(parent)).sort()).toEqual(['.tmp-active', '.tmp-file']);
+    expect(await readFile(join(temporary, 'file'), 'utf8')).toBe('active');
+    expect(await readFile(join(parent, '.tmp-file'), 'utf8')).toBe('interrupted');
+  });
+
+  it.each(['revision', 'marker'])('clear は %s のリンクだけを外し、再展開できる', async (kind) => {
+    const { directory, git } = await repository();
+    await writeFile(join(directory, 'file'), 'history');
+    await commitAll(directory, 'initial');
+    const rev = (await git.head())!;
+    const storage = await temporaryDirectory();
+    const store = new RevisionArchiveStore(storage);
+    const root = store.rootFor(git.root, rev);
+    const target = join(storage, 'target');
+    const sentinel = join(target, 'sentinel');
+    await mkdir(target);
+    await writeFile(sentinel, 'keep');
+    await mkdir(dirname(root), { recursive: true });
+    const link = kind === 'revision' ? root : `${root}.complete`;
+    const linked = kind === 'revision' ? target : sentinel;
+    const before = (await lstat(linked)).mtimeMs;
+    await symlink(linked, link, kind === 'revision' ? 'junction' : 'file');
+
+    await store.clear();
+    await expect(lstat(link)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await store.get(git, rev, [])).toBe(root);
+    expect(await readFile(join(root, 'file'), 'utf8')).toBe('history');
+    expect(await readdir(target)).toEqual(['sentinel']);
+    expect(await readFile(sentinel, 'utf8')).toBe('keep');
+    expect((await lstat(linked)).mtimeMs).toBe(before);
+  });
+
+  it('初回の取得でまだ存在しない拡張の保存領域を作る', async () => {
+    const { directory, git } = await repository();
+    await writeFile(join(directory, 'file'), 'history');
+    await commitAll(directory, 'initial');
+    const rev = (await git.head())!;
+    const storage = join(await temporaryDirectory(), 'missing', 'storage');
+    const store = new RevisionArchiveStore(storage);
+    await expect(lstat(storage)).rejects.toMatchObject({ code: 'ENOENT' });
+    const root = await store.get(git, rev, []);
+    expect((await lstat(join(storage, 'revisionArchives'))).isDirectory()).toBe(true);
+    expect(await readFile(join(root, 'file'), 'utf8')).toBe('history');
+  });
+
+  it('prune は完了情報が欠けた展開と作業用ディレクトリを残す', async () => {
+    const { git, store, root, parent, rev } = await fixture();
+    const unpinned = store.rootFor(git.root, 'b'.repeat(40));
+    const orphan = store.rootFor(git.root, 'c'.repeat(40));
+    await mkdir(root, { recursive: true });
+    await mkdir(unpinned);
+    await mkdir(join(parent, '.tmp-active'));
+    await writeFile(`${orphan}.complete`, 'orphan');
+    expect(await store.prune(0, new Set([root]))).toEqual([]);
+    expect((await readdir(parent)).sort()).toEqual(['.tmp-active', rev, 'b'.repeat(40), `${'c'.repeat(40)}.complete`]);
+  });
+
+  it('保存先の残骸を片付けて再展開する', async () => {
+    const { directory, git } = await repository();
+    await writeFile(join(directory, 'file'), 'history');
+    await commitAll(directory, 'initial');
+    const rev = (await git.head())!;
+    const store = new RevisionArchiveStore(await temporaryDirectory());
+    const root = store.rootFor(git.root, rev);
+    await debris(root);
+    expect(await store.get(git, rev, [])).toBe(root);
+    expect(await readFile(join(root, 'file'), 'utf8')).toBe('history');
+    expect(await store.valid(root, git.root)).toBe(true);
+    expect((await readdir(dirname(root))).sort()).toEqual([rev, `${rev}.complete`]);
+  });
+
+  it('有効な展開を再利用するときに別の作業ファイルを残す', async () => {
+    const { git, store, rev, root, parent } = await fixture();
+    await mkdir(root, { recursive: true });
+    await writeFile(`${root}.complete`, JSON.stringify({ repo: git.root, links: [] }));
+    const temporary = join(parent, '.tmp-x');
+    await writeFile(temporary, 'interrupted');
+    expect(await store.get(git, rev, [])).toBe(root);
+    expect(await readFile(temporary, 'utf8')).toBe('interrupted');
+  });
+
+  it('ファイルの親が通常ファイルならそのパスだけ除外して展開する', async () => {
+    const { directory, git } = await repository();
+    await mkdir(join(directory, 'nested'));
+    await writeFile(join(directory, 'nested', 'file'), 'history');
+    await writeFile(join(directory, 'other'), 'keep');
+    await commitAll(directory, 'initial');
+    const rev = (await git.head())!;
+    const warning = vi.fn();
+    const store = new RevisionArchiveStore(await temporaryDirectory(), warning);
+    const root = store.rootFor(git.root, rev);
+    const expand = git.expandRevision.bind(git);
+    vi.spyOn(git, 'expandRevision').mockImplementationOnce(async (...args) => {
+      const [name] = await readdir(dirname(root));
+      await writeFile(join(dirname(root), name!, 'nested'), 'collision');
+      return expand(...args);
+    });
+    expect(await store.get(git, rev, [])).toBe(root);
+    expect(await readFile(join(root, 'other'), 'utf8')).toBe('keep');
+    expect(await readFile(join(root, 'nested'), 'utf8')).toBe('collision');
+    expect(warning).toHaveBeenCalledExactlyOnceWith('保存先で利用できないパスを除外してリビジョンを展開しました');
+  });
+
+  it('一覧に載ったリポジトリのディレクトリが消えたら残りの掃除を続ける', async () => {
+    const { store, root, parent, archives } = await fixture();
+    await mkdir(root, { recursive: true });
+    const other = store.rootFor('/other-repo', 'b'.repeat(64));
+    await mkdir(other, { recursive: true });
+    const read = fs.readdir.bind(fs);
+    const list = vi.spyOn(fs, 'readdir').mockImplementation(async (...args) => {
+      if (args[0] === parent) {
+        await rm(parent, { recursive: true, force: true });
+      }
+      return read(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await store.initialize();
+    } finally {
+      list.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(await readdir(archives)).toEqual([repositoryId('/other-repo')]);
+    expect(await readdir(dirname(other))).toEqual([]);
+  });
+
+  it('時刻更新の時点で完了情報が消えたら残りの LRU 整理を続ける', async () => {
+    const { git, store, rev, root } = await fixture();
+    const other = store.rootFor(git.root, 'b'.repeat(40));
+    for (const path of [root, other]) {
+      await mkdir(path, { recursive: true });
+      await writeFile(`${path}.complete`, JSON.stringify({ repo: git.root, links: [] }));
+    }
+    const touch = fs.utimes.bind(fs);
+    const update = vi.spyOn(fs, 'utimes').mockImplementation(async (path, atime, mtime) => {
+      if (path === `${root}.complete`) {
+        await rm(path);
+      }
+      await touch(path, atime, mtime);
+    });
+    syncBuiltinESMExports();
+    try {
+      expect(await store.prune(0, new Set([root]))).toEqual([other]);
+    } finally {
+      update.mockRestore();
+      syncBuiltinESMExports();
+    }
+    expect(await readdir(dirname(root))).toEqual([rev]);
+  });
+
+  it.each(['一時ディレクトリ', 'リポジトリディレクトリ'])(
+    'Git の読み出し中に %s がリンクになると展開を中止する',
+    async (kind) => {
+      const { directory, git } = await repository();
+      await writeFile(join(directory, 'file'), 'history');
+      await commitAll(directory, 'initial');
+      const rev = (await git.head())!;
+      const storage = await temporaryDirectory();
+      const store = new RevisionArchiveStore(storage);
+      const root = store.rootFor(git.root, rev);
+      const parent = dirname(root);
+      const target = join(storage, 'target');
+      await mkdir(target);
+      await writeFile(join(target, 'sentinel'), 'keep');
+      const read = git.revisionFiles.bind(git);
+      vi.spyOn(git, 'revisionFiles').mockImplementationOnce(async (...args) => {
+        await read(...args);
+        const [name] = await readdir(parent);
+        const replaced = kind === '一時ディレクトリ' ? join(parent, name!) : parent;
+        await rename(replaced, join(storage, 'original'));
+        await symlink(target, replaced, 'junction');
+      });
+      await expect(store.get(git, rev, [])).rejects.toThrow('保存先がディレクトリではありません');
+      expect(await store.valid(root, git.root)).toBe(false);
+      expect(await readdir(target)).toEqual(['sentinel']);
+      expect(await readFile(join(target, 'sentinel'), 'utf8')).toBe('keep');
+    },
+  );
+});
 
 describe('revisionArchiveStore', () => {
   it('不正なツリーパスだけを除外し、安全なファイルを展開して一度通知する', async () => {
@@ -525,8 +867,32 @@ describe('revisionArchiveStore の境界', () => {
     const rev = (await git.head())!;
     await rm(join(directory, 'vendor'));
     await mkdir(join(directory, 'vendor/modules'), { recursive: true });
-    const root = await new RevisionArchiveStore(await temporaryDirectory()).get(git, rev, ['vendor/modules']);
+    const warning = vi.fn();
+    const store = new RevisionArchiveStore(await temporaryDirectory(), warning);
+    const root = await store.get(git, rev, ['vendor/modules']);
     expect(await readFile(join(root, 'vendor'), 'utf8')).toBe('historical file');
+    expect(warning).toHaveBeenCalledExactlyOnceWith('履歴のパスと重複するリンクを除いてリビジョンを展開しました');
+    expect(await store.links(root)).toEqual([]);
+  });
+  it('作業用ディレクトリでリンク先の親がファイルなら警告して省略する', async () => {
+    const { directory, git } = await repository();
+    await writeFile(join(directory, 'file'), 'history');
+    await commitAll(directory, 'initial');
+    const rev = (await git.head())!;
+    await mkdir(join(directory, 'vendor/modules'), { recursive: true });
+    const warning = vi.fn();
+    const store = new RevisionArchiveStore(await temporaryDirectory(), warning);
+    const parent = dirname(store.rootFor(git.root, rev));
+    const expand = git.expandRevision.bind(git);
+    vi.spyOn(git, 'expandRevision').mockImplementationOnce(async (...args) => {
+      await expand(...args);
+      const [temporary] = await readdir(parent);
+      await writeFile(join(parent, temporary!, 'vendor'), 'keep');
+    });
+    const root = await store.get(git, rev, ['vendor/modules']);
+    expect(await readFile(join(root, 'vendor'), 'utf8')).toBe('keep');
+    expect(warning).toHaveBeenCalledExactlyOnceWith('親がファイルのリンクを除いてリビジョンを展開しました');
+    expect(await store.links(root)).toEqual([]);
   });
   it('再利用と保持対象の時刻を更新し、後の LRU で残す', async () => {
     archiveClock();
@@ -703,6 +1069,7 @@ describe('revisionArchiveStore のリンクパターン', () => {
     await expect(lstat(join(root, 'new'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await new RevisionArchiveStore(await temporaryDirectory()).links(root)).toEqual(await store.links(root));
     expect(await store.get(git, rev, [])).toBe(root);
+    expect(await store.valid(root, directory)).toBe(true);
     expect(await store.links(root)).toHaveLength(2);
   });
   it('現在追跡中のディレクトリは古い履歴に存在しなくてもリンクしない', async () => {
