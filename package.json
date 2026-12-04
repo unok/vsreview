@@ -71,7 +71,7 @@
       "vsreview-panel": [
         {
           "id": "vsreview.explanation",
-          "name": "解説",
+          "name": "Explanation",
           "type": "webview"
         }
       ]

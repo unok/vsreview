@@ -162,7 +162,7 @@ it('マニフェストのパネルに解説の Webview を登録し、起動イ�
     title: 'VSReview',
     icon: 'assets/review.svg',
   });
-  expect(manifest.contributes.views['vsreview-panel']).toContainEqual({ id, name: '解説', type: 'webview' });
+  expect(manifest.contributes.views['vsreview-panel']).toContainEqual({ id, name: 'Explanation', type: 'webview' });
   expect(manifest.activationEvents).toContain(`onView:${id}`);
   // VS Code はビューコンテナーの ID に英数字・「_」・「-」だけを受け付け、それ以外はビューを Explorer に回す。
   for (const container of Object.values(manifest.contributes.viewsContainers).flat()) {
