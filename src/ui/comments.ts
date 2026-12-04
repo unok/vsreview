@@ -425,25 +425,74 @@ export class ReviewComments implements vscode.Disposable {
       }
     };
     await validate();
-    const body = await vscode.window.showInputBox({
-      title: 'ファイル全体へのレビューコメント',
-      prompt: target.file.path,
-      ignoreFocusOut: true,
-    });
-    if (!body?.trim()) {
-      return;
-    }
-    await validate();
-    const comment: ReviewComment = {
-      ...this.base(target, body),
-      side: 'file',
-      startLine: 0,
-      endLine: 0,
-      code: '',
-      hunkHeader: '',
-      excerpt: '',
+    const saveFileComment = async (body: string): Promise<void> => {
+      await validate();
+      const comment: ReviewComment = {
+        ...this.base(target, body),
+        side: 'file',
+        startLine: 0,
+        endLine: 0,
+        code: '',
+        hunkHeader: '',
+        excerpt: '',
+      };
+      // 永続化後の描画エラーで保存を失敗扱いにすると、保存済みの本文を再送できてしまう。
+      await this.mutate((values) => [...values, comment], { onRefreshError: showError });
     };
-    await this.mutate((values) => [...values, comment]);
+
+    // showInputBox は確定時に閉じるため、保存失敗時に本文を残せる createInputBox を使う。
+    const input = vscode.window.createInputBox();
+    input.title = 'ファイル全体へのレビューコメント';
+    input.prompt = target.file.path;
+    input.ignoreFocusOut = true;
+    let hidden = false;
+    let saving: Promise<void> | undefined;
+    const subscriptions: vscode.Disposable[] = [];
+    try {
+      await new Promise<void>((resolve) => {
+        subscriptions.push(
+          input.onDidHide(() => {
+            hidden = true;
+            resolve();
+          }),
+          input.onDidAccept(() => {
+            if (hidden || saving) {
+              return;
+            }
+            const body = input.value;
+            if (!body.trim()) {
+              input.hide();
+              return;
+            }
+            // 保存失敗後も同じ入力欄でやり直せるよう、無効化によるフォーカスの喪失を避ける。
+            input.busy = true;
+            saving = saveFileComment(body).then(
+              () => {
+                if (!hidden) {
+                  input.hide();
+                }
+              },
+              (error: unknown) => {
+                // 行コメントは reject で入力欄が残る。ここでは閉じるまでコマンドを続け、通知して再試行を待つ。
+                showError(error);
+                if (!hidden) {
+                  saving = undefined;
+                  input.busy = false;
+                }
+              },
+            );
+          }),
+        );
+        input.show();
+      });
+      // 確定した書き込みや失敗の通知をコマンド完了後に持ち越さない。
+      await saving;
+    } finally {
+      for (const subscription of subscriptions) {
+        subscription.dispose();
+      }
+      input.dispose();
+    }
   }
   id(argument: unknown): string | undefined {
     for (const [thread, id] of this.threads) {

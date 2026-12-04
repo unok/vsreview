@@ -4,7 +4,7 @@ import { runGit } from '../src/git/client';
 import { E2E_POLL_MS, poll, waitForActiveEditor } from './timeouts';
 import { clickCommentInput, clickCommentSaveButton, createCommentInput } from './commentInput';
 import { selectQuickPick } from './quickPick';
-import { clickWorkbenchElement, evaluateWorkbench, visibleElementExpression } from './workbench';
+import { clickWorkbenchElement, evaluateWorkbench, submitWorkbenchInput, visibleElementExpression } from './workbench';
 import { commitAll } from '../fixtures/gitFixtures.mts';
 import { realpath, writeFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
@@ -759,5 +759,36 @@ export async function run(): Promise<void> {
   // 再生成の確認ダイアログで自動操作が止まるため、失敗の検証は未生成のコミットを使う。
   // 再生成に失敗しても以前の解説が残ることは test/reviewExplanations.test.ts で確かめる。
   await checkExplanationFailure(api, historical, historicalMain);
+  await writeFile(resultFile, JSON.stringify({ status: 'started', step: 'file comment' }));
+  const fileBody = 'ファイル全体の構成を確認してください';
+  const fileCommentInput = `(() => {
+    const widget = document.querySelector('.quick-input-widget');
+    if (widget?.querySelector('.quick-input-title')?.textContent === 'ファイル全体へのレビューコメント') {
+      return widget.querySelector('.quick-input-box input');
+    }
+  })()`;
+  await Promise.all([
+    vscode.commands.executeCommand('vsreview.addFileComment', explanationMain),
+    (async () => {
+      await clickWorkbenchElement(
+        visibleElementExpression(fileCommentInput, 'ファイルコメントの入力欄が開きませんでした'),
+      );
+      await submitWorkbenchInput(fileBody);
+      await poll(
+        async () =>
+          (await evaluateWorkbench<boolean>(`!(${fileCommentInput})?.getBoundingClientRect().width`))
+            ? true
+            : undefined,
+        'ファイルコメントの入力欄が閉じませんでした',
+      );
+    })(),
+  ]);
+  const fileComments = api.comments.all.filter((comment) => comment.side === 'file');
+  assert.equal(fileComments.length, 1);
+  assert.equal(fileComments[0]?.body, fileBody);
+  assert.equal(fileComments[0]?.path, 'main.ts');
+  assert.equal(fileComments[0]?.commit, explanationMain.commit.hash);
+  assert.equal(fileComments[0]?.parent, explanationMain.parent);
+  assert.equal(fileComments[0]?.purpose, 'fix');
   await writeFile(resultFile, JSON.stringify({ status: 'passed' }));
 }

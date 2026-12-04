@@ -8,6 +8,7 @@ import {
   registerPullRequestsTree,
   reviewsFor,
   waitFor,
+  submitInputBox,
   accessFor,
   disposeAfter,
   repository,
@@ -472,8 +473,7 @@ describe('pullRequestsTree', () => {
       const service = new ReviewComments(state, vi.fn(), documents, access, reviewsFor(tree));
       disposeAfter(service);
       const opened = (await documents.openDiffs())[0]!.ref;
-      window.showInputBox.mockResolvedValueOnce('closed PR comment');
-      await service.addFileComment(opened);
+      await submitInputBox(() => service.addFileComment(opened), 'closed PR comment');
       expect(deserialize(state.value)).toMatchObject([
         {
           body: 'closed PR comment',

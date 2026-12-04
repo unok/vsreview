@@ -94,6 +94,16 @@ export async function evaluateWorkbench<T>(expression: string): Promise<T | unde
   });
 }
 
+export async function submitWorkbenchInput(text: string): Promise<void> {
+  await withWorkbench(async (request) => {
+    await request('Input.insertText', { text });
+    const enterKeyCode = 13;
+    const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: enterKeyCode };
+    await request('Input.dispatchKeyEvent', { type: 'rawKeyDown', ...enter });
+    await request('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+  });
+}
+
 /** ページ内で { x, y }（またはその Promise）を返す式を評価し、その座標をクリックする。 */
 export async function clickWorkbenchElement(
   locateExpression: string,

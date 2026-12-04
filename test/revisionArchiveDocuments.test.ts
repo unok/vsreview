@@ -9,6 +9,7 @@ import {
   disposeAfter,
   gitProcesses,
   waitFor,
+  submitInputBox,
 } from './fixtures';
 import { revisionUri } from '../src/ui/revisions';
 import { FilesTree } from '../src/ui/files';
@@ -27,7 +28,6 @@ import { commitAll } from './gitFixtures';
 import {
   activateTab,
   docs,
-  input,
   workspaceFolderConfiguration,
   window,
   rangeProviderAssigned,
@@ -86,8 +86,7 @@ describe('revisionArchiveDocuments', () => {
         purpose,
       );
       const ref = await documents.assertCommentable(doc);
-      input.mockResolvedValueOnce('ファイルへの質問');
-      await service.addFileComment(ref, doc);
+      await submitInputBox(() => service.addFileComment(ref, doc), 'ファイルへの質問');
       expect(
         service.all.map((comment) => ({ purpose: comment.purpose, side: comment.side, path: comment.path })),
       ).toEqual([

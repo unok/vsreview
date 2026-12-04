@@ -13,11 +13,11 @@ import type { WorkspaceFolder, Memento, ExtensionContext, Disposable } from 'vsc
 import type { ReviewComment } from '../src/core/model';
 import { syncBuiltinESMExports } from 'node:module';
 import { GitClient, runGit, type GitFactory } from '../src/git/client';
-import { Uri, resetVscode, settleRangeRequests } from './vscodeMock';
+import { Uri, resetVscode, settleRangeRequests, window } from './vscodeMock';
 import { join } from 'node:path';
 import { commitAll, createRepository, createTemporaryDirectory, TEST_AUTHOR } from './gitFixtures';
 import { writeFile, rm } from 'node:fs/promises';
-import { afterEach, beforeEach, vi } from 'vitest';
+import { afterEach, beforeEach, expect, vi } from 'vitest';
 const disposables: (() => void | Promise<void>)[] = [];
 beforeEach(resetVscode);
 afterEach(async () => {
@@ -144,6 +144,40 @@ export function workspaceFolder(path: string, index = 0): WorkspaceFolder {
 export const ASYNC_TEST_TIMEOUT_MS = 10000;
 export function waitFor(assertion: () => void | Promise<void>): Promise<void> {
   return vi.waitFor(assertion, { timeout: ASYNC_TEST_TIMEOUT_MS });
+}
+
+export async function shownInputBox<T>(start: () => Promise<T>) {
+  const firstNewBox = window.createInputBox.mock.calls.length;
+  const pending = start();
+  let settled = false;
+  const markSettled = () => {
+    settled = true;
+  };
+  void pending.then(markSettled, markSettled);
+  const visibleBox = () => {
+    const result = window.createInputBox.mock.results
+      .slice(firstNewBox)
+      .find((result) => result.type === 'return' && result.value.visible);
+    return result?.type === 'return' ? result.value : undefined;
+  };
+  await waitFor(() => expect(settled || !!visibleBox()).toBe(true));
+  const box = settled ? undefined : visibleBox();
+  if (!box) {
+    await pending;
+    throw new Error('入力欄が表示されませんでした');
+  }
+  return { box, pending };
+}
+
+export async function submitInputBox(start: () => Promise<unknown>, value: string | undefined): Promise<void> {
+  const { box, pending } = await shownInputBox(start);
+  if (value === undefined) {
+    box.hide();
+  } else {
+    box.value = value;
+    box.accept();
+  }
+  await pending;
 }
 
 export function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void } {
