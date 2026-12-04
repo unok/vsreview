@@ -14,8 +14,8 @@ export class RepositoryPermissions<T extends unknown[]> {
   private generation = 0;
   private readonly writes = new SerialQueue();
   private readonly pending = new PromiseCache<boolean>();
-  // 削除失敗は呼び出し元に返して通知する。同じインスタンスでリセットをやり直して消せるが、
-  // 先に再起動すると削除に失敗した回答が再び有効になりうる。
+  // 永続化に失敗したキーは、このインスタンスでは未回答として扱う。
+  // リセットをやり直す前に再起動すると、削除に失敗した回答が再び有効になりうる。
   private readonly remainingResetKeys = new Set<string>();
   constructor(
     private readonly state: vscode.Memento,
@@ -53,7 +53,13 @@ export class RepositoryPermissions<T extends unknown[]> {
           if (generation !== this.generation) {
             return false;
           }
-          await this.state.update(key, allowed);
+          try {
+            await this.state.update(key, allowed);
+          } catch (error) {
+            // Memento は永続化に失敗してもメモリ上の回答を更新していることがある。
+            this.remainingResetKeys.add(key);
+            throw error;
+          }
           this.remainingResetKeys.delete(key);
           return generation === this.generation && allowed;
         });

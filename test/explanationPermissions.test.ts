@@ -28,6 +28,19 @@ async function partiallyFailingReset() {
   return { state, permissions: new ExplanationPermissions(state), error, update };
 }
 
+function failPersistenceOnce(state: KeyedState, persisted: KeyedState, error: Error): void {
+  const update = state.update.bind(state);
+  vi.spyOn(state, 'update')
+    .mockImplementation(async (key, value) => {
+      await update(key, value);
+      await persisted.update(key, value);
+    })
+    .mockImplementationOnce(async (key, value) => {
+      await update(key, value);
+      throw error;
+    });
+}
+
 describe('explanationPermissions', () => {
   it('外部の LLM サービスへの送信を確認し、許可を保存する', async () => {
     const state = new KeyedState();
@@ -238,23 +251,36 @@ describe('explanationPermissions', () => {
     const key = explanationPermissionKey('/repo', 'claude');
     await state.update(key, true);
     await persisted.update(key, true);
-    const update = state.update.bind(state);
     const error = new Error('削除の永続化に失敗');
-    vi.spyOn(state, 'update')
-      .mockImplementation(async (key, value) => {
-        await update(key, value);
-        await persisted.update(key, value);
-      })
-      .mockImplementationOnce(async (key, value) => {
-        await update(key, value);
-        throw error;
-      });
+    failPersistenceOnce(state, persisted, error);
     const permissions = new ExplanationPermissions(state);
     await expect(permissions.reset()).rejects.toBe(error);
     expect(state.keys()).toEqual([]);
     expect(persisted.get(key)).toBe(true);
     await expect(permissions.reset()).resolves.toBeUndefined();
     expect(persisted.get(key)).toBeUndefined();
+  });
+  it.each([
+    { answer: '送信を許可', cached: true, retry: '拒否', saved: false },
+    { answer: '拒否', cached: false, retry: '送信を許可', saved: true },
+  ])('$answer がメモリに残っても永続化に失敗したら再確認する', async ({ answer, cached, retry, saved }) => {
+    const state = new KeyedState();
+    const persisted = new KeyedState();
+    const key = explanationPermissionKey('/repo', 'claude');
+    const error = new Error('回答の永続化に失敗');
+    failPersistenceOnce(state, persisted, error);
+    const permissions = new ExplanationPermissions(state);
+    warning.mockResolvedValueOnce(answer).mockResolvedValueOnce(retry);
+
+    await expect(permissions.allowed('/repo', 'claude')).rejects.toBe(error);
+    expect(state.get(key)).toBe(cached);
+    expect(persisted.get(key)).toBeUndefined();
+    expect(await permissions.denied('/repo', 'claude')).toBe(false);
+    expect(warning).toHaveBeenCalledTimes(1);
+    expect(await permissions.allowed('/repo', 'claude')).toBe(saved);
+    expect(persisted.get(key)).toBe(saved);
+    expect(await permissions.allowed('/repo', 'claude')).toBe(saved);
+    expect(warning).toHaveBeenCalledTimes(2);
   });
   it('展開の許可の保存キーは変わらない', () => {
     expect(archivePermissionKey('/repo')).toMatch(/^vsreview\.archivePermission\.[a-f0-9]{64}$/);
