@@ -77,6 +77,15 @@ export async function temporaryDirectory(): Promise<string> {
   return path;
 }
 
+// 停止のテストが失敗しても、Vitest のタイムアウト前に偽コマンドを終了させる。
+export const EXIT_IF_TEST_COMMAND_HANGS = 'setTimeout(() => process.exit(3), 4000);';
+
+export async function fakeExecutable(name: string, script: string): Promise<string> {
+  const path = join(await temporaryDirectory(), name);
+  await writeFile(path, `#!${process.execPath}\n${script}`, { mode: 0o755 });
+  return path;
+}
+
 export class MemoryState implements Memento {
   value: unknown;
   writes: unknown[] = [];
@@ -194,6 +203,14 @@ export function gitProcesses() {
   const spy = vi.spyOn(childProcess, 'execFile');
   syncBuiltinESMExports();
   return spy;
+}
+
+export function firstCommandChild(processes: ReturnType<typeof gitProcesses>): childProcess.ChildProcess {
+  const child: unknown = processes.mock.results[0]?.value;
+  if (!(child instanceof childProcess.ChildProcess)) {
+    throw new Error('コマンドの子プロセスを取得できません');
+  }
+  return child;
 }
 
 export const pullRequest = {

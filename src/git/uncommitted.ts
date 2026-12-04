@@ -16,6 +16,8 @@ const INDEX_FILE = 'index';
 // 一時 index の操作で sharedindex.* が gitDir に作られるのを防ぐ。
 const INDEX_CONFIG = ['core.splitIndex=false'];
 const SNAPSHOT_RETRY_DELAYS_MS = [100, 300] as const;
+// 大きな未追跡ファイルの読み込みや clean フィルターの処理に猶予を与える。
+const SNAPSHOT_ADD_TIMEOUT_MS = 10 * 60_000;
 
 export type CaptureUncommitted = (git: GitClient) => Promise<UncommittedChanges>;
 export const captureUncommittedChanges: CaptureUncommitted = (git) =>
@@ -65,7 +67,7 @@ async function createSnapshot(git: GitClient, createdAt: string): Promise<Uncomm
     if (indexTime) {
       await utimes(index, indexTime, indexTime);
     }
-    await runGit(git.root, ['add', '-A'], '', options);
+    await runGit(git.root, ['add', '-A'], '', { ...options, timeout: SNAPSHOT_ADD_TIMEOUT_MS });
     const workingTree = (await runGit(git.root, ['write-tree'], '', options)).toString('utf8').trim();
     const commit = async (tree: string, parent: string | undefined): Promise<string> =>
       (

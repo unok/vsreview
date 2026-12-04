@@ -1,4 +1,4 @@
-import { COMMAND_MAX_BUFFER_BYTES, commandEnvironment } from './environment';
+import { COMMAND_MAX_BUFFER_BYTES, commandDeadline, commandEnvironment } from './environment';
 import { execFile } from 'node:child_process';
 import { ghExecutable } from './executable.mts';
 import {
@@ -18,25 +18,27 @@ export const runGh: GhExecutor = (repo, args) =>
     const env = commandEnvironment();
     // cwd と異なるリポジトリへ gh が向かないよう、外部からの指定を除く。
     delete env.GH_REPO;
+    const deadline = commandDeadline(GH_TIMEOUT_MS);
     const child = execFile(
       ghExecutable(),
       [...args],
       {
         cwd: repo,
-        timeout: GH_TIMEOUT_MS,
         env: { ...env, GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat' },
         windowsHide: true,
         maxBuffer: COMMAND_MAX_BUFFER_BYTES,
         encoding: 'utf8',
       },
       (error, stdout, stderr) => {
-        if (error) {
-          reject(new Error(`gh: ${stderr.trim() || error.message}`));
+        const reason = deadline.finish() ?? (error ? stderr.trim() || error.message : undefined);
+        if (reason !== undefined) {
+          reject(new Error(`gh: ${reason}`));
         } else {
           done(stdout);
         }
       },
     );
+    deadline.start(child);
     child.stdin?.on('error', () => {
       /* 実行失敗は execFile のコールバックで通知する。 */
     });

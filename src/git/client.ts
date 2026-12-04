@@ -3,7 +3,7 @@ import { archivePathKey } from '../core/revisionArchive';
 import { GitStreamReader, copyBlob, type RevisionBlob } from './blobStream';
 import { isUtf8 } from 'node:buffer';
 import type { Writable } from 'node:stream';
-import { COMMAND_MAX_BUFFER_BYTES, commandEnvironment } from './environment';
+import { COMMAND_MAX_BUFFER_BYTES, commandDeadline, commandEnvironment } from './environment';
 import { gitExecutable } from './executable.mts';
 import { constants } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,6 +29,8 @@ import {
 } from '../core/gitParsing';
 import { DIFF_CONTEXT_LINES, isBinaryPatch, mapLine, type LineMapping } from '../core/diff';
 
+// 大きな履歴の走査や差分の計算に猶予を与える。
+const GIT_DEFAULT_TIMEOUT_MS = 120_000;
 // 自動更新キューを無期限に止めず、通常のネットワーク待ちには30秒の猶予を与える。
 export const GIT_FETCH_TIMEOUT_MS = 30_000;
 // 総処理時間ではなく、Git からデータが届かない時間を制限する。
@@ -46,7 +48,8 @@ export class GitError extends Error {
     readonly stderr: string,
     readonly exitCode: number | string | undefined,
   ) {
-    super(`git ${args[0] ?? ''}: ${stderr.trim() || 'コマンドが失敗しました'}`);
+    const subcommand = args.find((arg) => !arg.startsWith('-')) ?? args[0] ?? '';
+    super(`git ${subcommand}: ${stderr.trim() || 'コマンドが失敗しました'}`);
   }
 }
 export function runGit(
@@ -56,6 +59,7 @@ export function runGit(
   options: { env?: NodeJS.ProcessEnv; timeout?: number; config?: readonly string[] } = {},
 ): Promise<Buffer> {
   return new Promise<Buffer>((done, reject) => {
+    const deadline = commandDeadline(options.timeout ?? GIT_DEFAULT_TIMEOUT_MS);
     const child = execFile(
       gitExecutable(),
       gitArguments(repo, args, options.config),
@@ -65,16 +69,19 @@ export function runGit(
         maxBuffer: COMMAND_MAX_BUFFER_BYTES,
         windowsHide: true,
         env: options.env ?? commandEnvironment(),
-        timeout: options.timeout,
       },
       (error, stdout, stderr) => {
-        if (error) {
+        const timeoutMessage = deadline.finish();
+        if (timeoutMessage) {
+          reject(new GitError(args, timeoutMessage, undefined));
+        } else if (error) {
           reject(new GitError(args, stderr.toString('utf8') || error.message, error.code ?? undefined));
         } else {
           done(stdout);
         }
       },
     );
+    deadline.start(child);
     child.stdin?.on('error', () => {
       /* コマンド失敗は execFile のコールバックで通知する。 */
     });
