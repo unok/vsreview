@@ -13,7 +13,7 @@ export interface OpenDiff {
 }
 type ReviewDocumentResolver = Pick<ReviewDocuments, 'resolve' | 'isExpanded'>;
 
-function activeDiffRef(diffs: readonly OpenDiff[]): DocumentRef | undefined {
+export function activeDiffRef(diffs: readonly OpenDiff[]): DocumentRef | undefined {
   return diffs.find(({ active }) => active)?.ref;
 }
 

@@ -7,11 +7,33 @@ function withPrefix(text: string, notification = true): string {
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
-export function showError(error: unknown): void {
-  void vscode.window.showErrorMessage(withPrefix(errorMessage(error)));
+interface NotificationAction {
+  label: string;
+  run(): Promise<void>;
 }
-export function showInfo(text: string): void {
-  void vscode.window.showInformationMessage(withPrefix(text));
+
+// showWarning は応答を返す。通知ボタンの処理は応答を待たずに呼び出し元へ戻す。
+function showNotification(
+  showMessage: (message: string, ...items: string[]) => Thenable<string | undefined>,
+  text: string,
+  action?: NotificationAction,
+): void {
+  void (async () => {
+    const answer = await showMessage(withPrefix(text), ...(action ? [action.label] : []));
+    if (action && answer === action.label) {
+      await action.run();
+    }
+  })().catch((error: unknown) => {
+    // 通知 API の失敗を同じ API で知らせると失敗を繰り返すため、ボタン処理からの例外もログに残す。
+    console.error('VSReview: 通知の処理に失敗しました', errorMessage(error));
+  });
+}
+
+export function showError(error: unknown, action?: NotificationAction): void {
+  showNotification(vscode.window.showErrorMessage, errorMessage(error), action);
+}
+export function showInfo(text: string, action?: NotificationAction): void {
+  showNotification(vscode.window.showInformationMessage, text, action);
 }
 export function showStatus(text: string): void {
   vscode.window.setStatusBarMessage(withPrefix(text, false), STATUS_MESSAGE_MS);

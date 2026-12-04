@@ -7,7 +7,11 @@ import type { ChangedFile } from '../src/core/gitParsing';
 import { PULL_REQUEST_REOPEN } from '../src/core/pullRequests';
 import { runGit } from '../src/git/client';
 import { ExplanationStore } from '../src/git/explanationStore';
-import { ExplanationCommands, REGENERATE_EXPLANATION } from '../src/ui/explanationCommands';
+import {
+  ExplanationCommands,
+  REGENERATE_EXPLANATION,
+  registerExplanationCommands,
+} from '../src/ui/explanationCommands';
 import { RESET_EXPLANATION_PERMISSIONS_TITLE, ReviewExplanations } from '../src/ui/explanations';
 import { PullRequestsTree } from '../src/ui/pullRequests';
 import type { PullRequestReviews } from '../src/ui/pullRequestReviews';
@@ -108,6 +112,26 @@ describe('ExplanationCommands', () => {
     expect(explanations.generate).toHaveBeenCalledOnce();
   });
 
+  it('古い PR の比較を取得できなければ、ボタンなしで一覧の更新を案内し、生成しない', async () => {
+    const { explanationCommands, explanations, pullRequestsTree, git } = await fixture();
+    const node = { kind: 'pullRequest', repo: git.root, pullRequest };
+    const context = extensionContext(new KeyedState());
+    registerExplanationCommands(context, explanationCommands, { reset: async () => {} });
+    try {
+      pullRequestsTree.target.mockRejectedValueOnce(new Error('一覧を更新して PR を開き直してください'));
+      await commands.executeCommand('vsreview.generateExplanation', node);
+      expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+        'VSReview: 一覧を更新して PR を開き直してください',
+      );
+      expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+      expect(explanations.generate).not.toHaveBeenCalled();
+    } finally {
+      for (const subscription of context.subscriptions) {
+        subscription.dispose();
+      }
+    }
+  });
+
   it('未コミットの区分は実行時のスナップショットを取り直し、変更が消えていれば空の一覧を渡す', async () => {
     const { explanationCommands, explanations, directory, git } = await fixture();
     await writeFile(join(directory, 'a.ts'), 'working\n');
@@ -140,11 +164,28 @@ describe('ExplanationCommands', () => {
     warning.mockResolvedValueOnce(answer);
     await explanationCommands.generate({ kind: 'commit', repo: git.root, commit });
     expect(warning).toHaveBeenCalledExactlyOnceWith(
-      expect.stringContaining('の解説を作り直しますか？差分をもう一度 AI Agent に送ります'),
+      `VSReview: ${commit.hash.slice(0, 8)} の解説を作り直しますか？差分をもう一度 AI Agent に送ります`,
       { modal: true },
       '再生成',
     );
     expect(explanations.generate).toHaveBeenCalledTimes(generated ? 1 : 0);
+    expect(window.showInformationMessage).not.toHaveBeenCalled();
+    expect(window.showErrorMessage).not.toHaveBeenCalled();
+    expect(window.setStatusBarMessage).not.toHaveBeenCalled();
+  });
+
+  it('ステージ済みの再生成は閉じ括弧の直後に空白を入れず確認する', async () => {
+    const { explanationCommands, explanations, directory, git } = await fixture({ has: true });
+    await writeFile(join(directory, 'a.ts'), 'staged\n');
+    await runGit(directory, ['add', 'a.ts']);
+    warning.mockResolvedValueOnce(undefined);
+    await explanationCommands.generate({ kind: 'uncommittedGroup', repo: git.root, change: { kind: 'staged' } });
+    expect(warning).toHaveBeenCalledExactlyOnceWith(
+      'VSReview: 未コミットの変更（ステージ済み）の解説を作り直しますか？差分をもう一度 AI Agent に送ります',
+      { modal: true },
+      '再生成',
+    );
+    expect(explanations.generate).not.toHaveBeenCalled();
   });
 
   it('解説がない比較は確認せずに生成し、保存済みかは索引の読み込み後に生成と同じ比較で調べる', async () => {
@@ -226,6 +267,7 @@ describe('ExplanationCommands', () => {
         access,
         store: new ExplanationStore(storage),
         permissions: { allowed: () => Promise.resolve(true), denied: () => Promise.resolve(false) },
+        navigation: { activeDiff: vi.fn(), openDiff: vi.fn() },
         run,
       });
     const node = { kind: 'commit', repo: git.root, commit };
@@ -243,7 +285,7 @@ describe('ExplanationCommands', () => {
     warning.mockResolvedValueOnce(undefined);
     await commandsFor(create()).generate(node);
     expect(warning).toHaveBeenCalledExactlyOnceWith(
-      expect.stringContaining('の解説を作り直しますか？'),
+      `VSReview: ${commit.hash.slice(0, 8)} の解説を作り直しますか？差分をもう一度 AI Agent に送ります`,
       { modal: true },
       '再生成',
     );
@@ -409,6 +451,7 @@ describe('ツリーの解説あり（PR・未コミット）', () => {
       access,
       store: new ExplanationStore(undefined),
       permissions: { allowed: () => Promise.resolve(true), denied: () => Promise.resolve(false) },
+      navigation: { activeDiff: vi.fn(), openDiff: vi.fn() },
       run,
     });
     const tree = new CommitsTree(

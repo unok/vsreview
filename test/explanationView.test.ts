@@ -124,6 +124,48 @@ it('タブなし・他の差分・別グループの通常編集タブを区別�
   expect(api.getExplanationView()?.state).toBe('notDiff');
 });
 
+it('失敗通知のボタンは先頭のバイナリを飛ばし、テキスト差分と解説ビューを開く', async () => {
+  const { directory, git } = await fixtures.repository();
+  await writeFile(join(directory, 'base.ts'), 'base\n');
+  await commitAll(directory, 'base');
+  await writeFile(join(directory, 'a.bin'), Buffer.from([0, 1, 2]));
+  await writeFile(join(directory, 'z.ts'), 'export const value = 1;\n');
+  await commitAll(directory, 'branch');
+  const commit = (await git.log(0, 1))[0]!;
+  expect((await git.files(commit)).map(({ path }) => path)).toEqual(['a.bin', 'z.ts']);
+  const state = new fixtures.KeyedState();
+  await state.update(explanationPermissionKey(git.root, 'claude'), true);
+  const context = fixtures.extensionContext(state);
+  mock.workspace.workspaceFolders = [fixtures.workspaceFolder(directory)];
+  mock.globalConfiguration.set('vsreview.autoRefresh', false);
+  vi.spyOn(agentCli, 'runAgent').mockRejectedValueOnce(new Error('テスト用の失敗'));
+  const response = fixtures.deferred<string | undefined>();
+  mock.window.showErrorMessage.mockReturnValueOnce(response.promise);
+  try {
+    const api = (await activate(context))!;
+    await fixtures.waitFor(() => expect(api.commitsTree.git?.root).toBe(git.root));
+    await generate({ kind: 'commit', repo: git.root, commit });
+    response.resolve('解説ビューを開く');
+    await fixtures.waitFor(() => {
+      expect(mock.commands.executeCommand).toHaveBeenCalledWith('vsreview.explanation.focus');
+    });
+    const opened = openedDiffs();
+    expect(opened).toHaveLength(1);
+    const ref = await api.resolveDocumentRef(opened[0]![1] as VSCodeUri);
+    expect(ref?.commit.hash).toBe(commit.hash);
+    expect(ref?.file.path).toBe('z.ts');
+    expect(mock.window.showInformationMessage).not.toHaveBeenCalled();
+    expect(mock.window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(
+      `VSReview: ${commit.hash.slice(0, 8)} の解説を生成できませんでした: テスト用の失敗`,
+      '解説ビューを開く',
+    );
+  } finally {
+    for (const subscription of context.subscriptions) {
+      subscription.dispose();
+    }
+  }
+});
+
 it('表示中のリポジトリをワークスペースから外すと、タブを切り替えなくても解説を消す', async () => {
   const { target, save, start } = await fixture();
   await save(target, { ...a, markdown: '表示中の解説' });

@@ -12,6 +12,12 @@ import { shortHash, uncommittedLabel } from '../core/presentation';
 import type { ReviewDocuments } from './documents';
 import { ChangedFiles, type RepositoryAccess } from './repositories';
 import { showInfo, showStatus } from './common';
+
+interface OpenDiffOptions {
+  onUnavailable?: (message: string) => void;
+  canOpen?: () => boolean;
+}
+
 export class ReviewDiff {
   constructor(
     private readonly documents: ReviewDocuments,
@@ -21,16 +27,21 @@ export class ReviewDiff {
     private readonly pullRequestReviews: Pick<PullRequestReviews, 'review'>,
     private readonly archives: Pick<RevisionArchives, 'withLease'>,
   ) {}
-  async openDiff(target: FileTarget, comment?: ReviewComment): Promise<boolean> {
-    return this.archives.withLease(() => this.showDiff(target, comment));
+  async openDiff(target: FileTarget, comment?: ReviewComment, options?: OpenDiffOptions): Promise<boolean> {
+    return this.archives.withLease(() => this.showDiff(target, comment, options));
   }
-  private async showDiff(target: FileTarget, comment?: ReviewComment): Promise<boolean> {
+  private async showDiff(
+    target: FileTarget,
+    comment: ReviewComment | undefined,
+    options: OpenDiffOptions | undefined,
+  ): Promise<boolean> {
+    const onUnavailable = options?.onUnavailable ?? showInfo;
     const git = this.access.client(target.repo);
     if (target.uncommitted) {
       // HEAD のない staged の親は空ツリーなので、コミットの存在確認から除く。
       const checkParent = target.uncommitted.kind === 'unstaged' || target.uncommitted.head !== undefined;
       if (!(await git.hasCommit(target.commit.hash)) || (checkParent && !(await git.hasCommit(target.parent)))) {
-        showInfo('保存したスナップショットのオブジェクトが見つからないため、差分を開けません');
+        onUnavailable('保存したスナップショットのオブジェクトが見つからないため、差分を開けません');
         return false;
       }
     }
@@ -44,7 +55,7 @@ export class ReviewDiff {
       );
     }
     if (await git.isSubmoduleChange(target.parent, target.commit.hash, target.file)) {
-      showInfo('サブモジュールの差分は表示できません');
+      onUnavailable('サブモジュールの差分は表示できません');
       return false;
     }
     const old = fileSide(target.file, 'old');
@@ -52,7 +63,7 @@ export class ReviewDiff {
     const oldContent = old.empty ? undefined : await git.content(target.parent, old.path);
     const newContent = next.empty ? undefined : await git.content(target.commit.hash, next.path);
     if (oldContent?.binary || newContent?.binary) {
-      showInfo('バイナリファイルの差分は表示できません');
+      onUnavailable('バイナリファイルの差分は表示できません');
       return false;
     }
     const { left, right } = await this.documents.diffUris(target);
@@ -60,6 +71,10 @@ export class ReviewDiff {
     const selectedDoc =
       comment && comment.side !== 'file' ? await vscode.workspace.openTextDocument(selectedUri) : undefined;
     const range = comment && selectedDoc ? commentRange(comment, selectedDoc) : undefined;
+    // 差分の準備を待つ間に、破棄や別の通知ボタンの押下が起こり得る。
+    if (options?.canOpen?.() === false) {
+      return false;
+    }
     await vscode.commands.executeCommand(
       'vscode.diff',
       left,
