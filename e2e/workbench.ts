@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict';
 import { E2E_TIMEOUT_MS, E2E_POLL_MS, CONTEXT_MENU_SETTLE_MS } from './timeouts';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { E2E_SCREEN_HEIGHT, E2E_SCREEN_WIDTH } from '../fixtures/e2eFixtures.mts';
 
 type WorkbenchRequest = (
   method: string,
@@ -84,13 +85,106 @@ function evaluate(request: WorkbenchRequest, expression: string, sessionId?: str
   return request('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
 }
 
+function evaluatedValue<T>(evaluated: Record<string, unknown>): T | undefined {
+  if (evaluated.exceptionDetails) {
+    throw new Error(JSON.stringify(evaluated.exceptionDetails));
+  }
+  return (evaluated.result as { value?: T }).value;
+}
+
 export async function evaluateWorkbench<T>(expression: string): Promise<T | undefined> {
-  return withWorkbench(async (request) => {
-    const evaluated = await evaluate(request, expression);
-    if (evaluated.exceptionDetails) {
-      throw new Error(JSON.stringify(evaluated.exceptionDetails));
+  return withWorkbench(async (request) => evaluatedValue<T>(await evaluate(request, expression)));
+}
+
+async function attachWorkbenchWebview(
+  request: WorkbenchRequest,
+  webviewSelector: string,
+): Promise<{ frameSession: string; offset: { x: number; y: number } }> {
+  let offset = { x: 0, y: 0 };
+  let frameSession: string | undefined;
+  // 外側の Webview は別オリジンなので CDP で入り、同一オリジンの内側は contentDocument で参照する。
+  const deadline = Date.now() + E2E_TIMEOUT_MS / 2;
+  let attachError: Error | undefined;
+  while (!frameSession && Date.now() < deadline) {
+    const owner = await request(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          for (const frame of document.querySelectorAll(${JSON.stringify(webviewSelector)})) {
+            const rect = frame.getBoundingClientRect();
+            if (frame.src && rect.width && rect.height) return { src: frame.src, x: rect.x, y: rect.y };
+          }
+        })()`,
+        returnByValue: true,
+      },
+      undefined,
+      deadline,
+    );
+    const frame = (owner.result as { value?: { src: string; x: number; y: number } }).value;
+    if (frame && Date.now() < deadline) {
+      const { targetInfos } = (await request('Target.getTargets', {}, undefined, deadline)) as {
+        targetInfos: { type: string; url: string; targetId: string }[];
+      };
+      const target = targetInfos.find(({ type, url }) => type === 'iframe' && url === frame.src);
+      if (target && Date.now() < deadline) {
+        try {
+          const attached = await request(
+            'Target.attachToTarget',
+            { targetId: target.targetId, flatten: true },
+            undefined,
+            deadline,
+          );
+          frameSession = attached.sessionId as string;
+          offset = frame;
+        } catch (error) {
+          // 遷移でターゲットが消えた場合は iframe の探索からやり直す。
+          if (!(error instanceof Error) || !error.message.includes('No target with given id')) {
+            throw error;
+          }
+          attachError = error;
+        }
+      }
     }
-    return (evaluated.result as { value?: T }).value;
+    if (!frameSession && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, Math.min(E2E_POLL_MS, deadline - Date.now())));
+    }
+  }
+  if (!frameSession) {
+    throw new Error(`Webview フレームに接続できませんでした (${webviewSelector})`, { cause: attachError });
+  }
+  return { frameSession, offset };
+}
+
+export function paneExpression(title: string): string {
+  return `[...document.querySelectorAll('.sidebar .pane')].find(pane =>
+    pane.querySelector('.pane-header')?.textContent.trim() === ${JSON.stringify(title)})`;
+}
+
+export function paneRowExpression(title: string, selector: string): string {
+  return `(${paneExpression(title)})?.querySelector(${JSON.stringify('.monaco-list-row' + selector)})`;
+}
+
+export async function evaluateWorkbenchWebview<T>(expression: string, webviewSelector: string): Promise<T | undefined> {
+  return withWorkbench(async (request) => {
+    const { frameSession } = await attachWorkbenchWebview(request, webviewSelector);
+    return evaluatedValue<T>(await evaluate(request, expression, frameSession));
+  });
+}
+
+export async function moveWorkbenchPointerAway(): Promise<void> {
+  await withWorkbench(async (request) => {
+    await request('Input.dispatchMouseEvent', { type: 'mouseMoved', x: 1, y: 1 });
+  });
+}
+
+export async function captureWorkbenchPng(): Promise<Buffer> {
+  return withWorkbench(async (request) => {
+    const { data } = await request('Page.captureScreenshot', {
+      format: 'png',
+      clip: { x: 0, y: 0, width: E2E_SCREEN_WIDTH, height: E2E_SCREEN_HEIGHT, scale: 1 },
+    });
+    assert.ok(typeof data === 'string', 'CDP が PNG を返しませんでした');
+    return Buffer.from(data, 'base64');
   });
 }
 
@@ -112,60 +206,9 @@ export async function clickWorkbenchElement(
   beforeClick?: () => Promise<void>,
 ): Promise<void> {
   await withWorkbench(async (request) => {
-    let offset = { x: 0, y: 0 };
-    let frameSession: string | undefined;
-    if (webviewSelector) {
-      // 外側の Webview は別オリジンなので CDP で入り、同一オリジンの内側は contentDocument で参照する。
-      const deadline = Date.now() + E2E_TIMEOUT_MS / 2;
-      let attachError: Error | undefined;
-      while (!frameSession && Date.now() < deadline) {
-        const owner = await request(
-          'Runtime.evaluate',
-          {
-            expression: `(() => {
-              for (const frame of document.querySelectorAll(${JSON.stringify(webviewSelector)})) {
-                const rect = frame.getBoundingClientRect();
-                if (frame.src && rect.width && rect.height) return { src: frame.src, x: rect.x, y: rect.y };
-              }
-            })()`,
-            returnByValue: true,
-          },
-          undefined,
-          deadline,
-        );
-        const frame = (owner.result as { value?: { src: string; x: number; y: number } }).value;
-        if (frame && Date.now() < deadline) {
-          const { targetInfos } = (await request('Target.getTargets', {}, undefined, deadline)) as {
-            targetInfos: { type: string; url: string; targetId: string }[];
-          };
-          const target = targetInfos.find(({ type, url }) => type === 'iframe' && url === frame.src);
-          if (target && Date.now() < deadline) {
-            try {
-              const attached = await request(
-                'Target.attachToTarget',
-                { targetId: target.targetId, flatten: true },
-                undefined,
-                deadline,
-              );
-              frameSession = attached.sessionId as string;
-              offset = frame;
-            } catch (error) {
-              // 遷移でターゲットが消えた場合は iframe の探索からやり直す。
-              if (!(error instanceof Error) || !error.message.includes('No target with given id')) {
-                throw error;
-              }
-              attachError = error;
-            }
-          }
-        }
-        if (!frameSession && Date.now() < deadline) {
-          await new Promise((resolve) => setTimeout(resolve, Math.min(E2E_POLL_MS, deadline - Date.now())));
-        }
-      }
-      if (!frameSession) {
-        throw new Error(`Webview フレームに接続できませんでした (${webviewSelector})`, { cause: attachError });
-      }
-    }
+    const { frameSession, offset } = webviewSelector
+      ? await attachWorkbenchWebview(request, webviewSelector)
+      : { frameSession: undefined, offset: { x: 0, y: 0 } };
     const evaluated = await evaluate(request, locateExpression, frameSession);
     const result = evaluated.result as { value?: { x: number; y: number } };
     if (!result.value || !Number.isFinite(result.value.x) || !Number.isFinite(result.value.y)) {

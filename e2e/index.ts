@@ -5,6 +5,7 @@ import { E2E_POLL_MS, poll, waitForActiveEditor } from './timeouts';
 import { clickCommentInput, clickCommentSaveButton, createCommentInput } from './commentInput';
 import { selectQuickPick } from './quickPick';
 import { clickWorkbenchElement, evaluateWorkbench, submitWorkbenchInput, visibleElementExpression } from './workbench';
+import { E2E_PULL_REQUEST_NUMBER } from '../fixtures/e2eFixtures.mts';
 import { commitAll } from '../fixtures/gitFixtures.mts';
 import { realpath, writeFile } from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
@@ -508,7 +509,7 @@ export async function run(): Promise<void> {
         (root) =>
           root.kind === 'root' &&
           root.snapshot.target.parent === prRef.parent &&
-          root.snapshot.target.pullRequest?.number === 12,
+          root.snapshot.target.pullRequest?.number === E2E_PULL_REQUEST_NUMBER,
       )
       ? true
       : undefined;
@@ -518,7 +519,7 @@ export async function run(): Promise<void> {
   const nextPrDiff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
   assert.ok(nextPrDiff instanceof vscode.TabInputTextDiff);
   assert.notEqual(nextPrDiff.original.toString(), prDiff.original.toString());
-  assert.equal((await api.resolveDocumentRef(nextPrDiff.original))?.pullRequest?.number, 12);
+  assert.equal((await api.resolveDocumentRef(nextPrDiff.original))?.pullRequest?.number, E2E_PULL_REQUEST_NUMBER);
   await vscode.commands.executeCommand('vsreview.previousFile');
   const previousPrDiff = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
   assert.ok(previousPrDiff instanceof vscode.TabInputTextDiff);
@@ -592,7 +593,9 @@ export async function run(): Promise<void> {
   const prComment = await poll(
     () =>
       Promise.resolve(
-        api.comments.all.find((comment) => comment.pullRequest?.number === 12 && comment.body === prBody),
+        api.comments.all.find(
+          (comment) => comment.pullRequest?.number === E2E_PULL_REQUEST_NUMBER && comment.body === prBody,
+        ),
       ),
     'PR コメントを保存できませんでした',
   );
@@ -620,12 +623,12 @@ export async function run(): Promise<void> {
   await writeFile(resultFile, JSON.stringify({ status: 'started', step: 'PR question export' }));
   const questionExport = vscode.commands.executeCommand('vsreview.exportComments');
   await selectQuickPick('エクスポート範囲', '特定の PR');
-  await selectQuickPick('PR を選択', 'PR #12 E2E PR review');
+  await selectQuickPick('PR を選択', `PR #${E2E_PULL_REQUEST_NUMBER} E2E PR review`);
   await selectQuickPick('エクスポート形式', 'Markdown');
   await questionExport;
   const question = vscode.window.activeTextEditor?.document.getText();
   assert.ok(question);
-  assert.ok(question.includes('### PR #12 "E2E PR review"'));
+  assert.ok(question.includes(`### PR #${E2E_PULL_REQUEST_NUMBER} "E2E PR review"`));
   assert.ok(question.includes('コードやコミットを変更せず'));
   assert.ok(question.includes('この引数の根拠は何ですか'));
   assert.ok(question.includes('種別: 質問'));

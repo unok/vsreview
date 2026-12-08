@@ -5,6 +5,10 @@
   "version": "0.1.0",
   "publisher": "vsreview",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/unok/vsreview.git"
+  },
   "engines": {
     "vscode": "^1.90.0"
   },
@@ -29,7 +33,8 @@
     "vscode:prepublish": "pnpm build",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
-    "test:e2e": "pnpm build && node scripts/e2e.mjs"
+    "test:e2e": "pnpm build && node scripts/e2e.mjs",
+    "screenshots": "pnpm build && node scripts/e2e.mjs --screenshots"
   },
   "contributes": {
     "viewsContainers": {

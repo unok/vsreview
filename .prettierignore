@@ -3,10 +3,6 @@ dist/
 .scratch/
 *.vsix
 coverage/
-.takt/*
-!.takt/config.yaml
-!.takt/workflows/
-!.takt/steps/
-!.takt/facets/
 pnpm-lock.yaml
+.takt/
 .multi-review/

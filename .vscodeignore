@@ -15,6 +15,7 @@ e2e/**
 dist/e2e/**
 .prettier*
 fixtures/**
-.multi-review/**
 .takt/**
+.multi-review/**
 .github/**
+docs/**

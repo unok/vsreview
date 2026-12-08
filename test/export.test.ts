@@ -1100,7 +1100,7 @@ describe('export', () => {
       expect(isExportRequest(request)).toBe(false);
     });
     describe('自動化の PR 要求', () => {
-      it('README の pullRequest 要求を受け付ける', () => {
+      it('PR の質問を Markdown で出力する要求を受け付ける', () => {
         expect(
           isExportRequest({
             scope: 'pullRequest',
