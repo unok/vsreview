@@ -97,6 +97,25 @@ describe('選んだ worktree の保存と復元', () => {
     return watchers.find(({ disposed, pattern }) => !disposed && pattern.baseUri.fsPath === path);
   }
 
+  async function waitForWatcher(path: string) {
+    await waitFor(() => expect(watcherFor(path)).toBeDefined());
+    return watcherFor(path)!;
+  }
+
+  function waitForRewatch(
+    previousWatcher: NonNullable<ReturnType<typeof watcherFor>>,
+    expectedRoots: readonly string[],
+  ): Promise<void> {
+    // 一時 worktree の削除との競合を避けるため、監視の張り直しまでを待つ。
+    // 監視対象がある場合、expectedRoots には最後に監視されるルートを含める。
+    return waitFor(() => {
+      expect(previousWatcher.disposed).toBe(true);
+      for (const root of expectedRoots) {
+        expect(watcherFor(root), root).toBeDefined();
+      }
+    });
+  }
+
   function reviewDocumentContext(): unknown {
     return commands.executeCommand.mock.calls
       .filter(([name, context]) => name === 'setContext' && context === 'vsreview.isReviewDocument')
@@ -286,9 +305,11 @@ describe('選んだ worktree の保存と復元', () => {
     expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 削除失敗');
 
     const removed = workspace.workspaceFolders[0]!;
+    const previousWatcher = await waitForWatcher(root);
     workspace.workspaceFolders = [];
     foldersChanged.fire({ added: [], removed: [removed] });
     await waitFor(() => expect(api.commitsTree.git).toBeUndefined());
+    await waitForRewatch(previousWatcher, []);
     expect(state.get(key)).toBeUndefined();
     expect(window.showErrorMessage).toHaveBeenCalledOnce();
   });
@@ -555,7 +576,7 @@ describe('選んだ worktree の保存と復元', () => {
       api = await start(root);
       expect(pick).not.toHaveBeenCalled();
     }
-    await waitFor(() => expect(watcherFor(linked)).toBeDefined());
+    await waitForWatcher(linked);
     const previousWatcher = watcherFor(root);
     expect(previousWatcher).toBeDefined();
     if (multiple) {
@@ -564,11 +585,7 @@ describe('選んだ worktree の保存と復元', () => {
       workspace.workspaceFolders.push(other);
     }
     foldersChanged.fire(multiple ? { added: [], removed: [other] } : { added: [other], removed: [] });
-    // 監視の張り直しは選択の引き継ぎと保存が終わった後に行われる。
-    await waitFor(() => {
-      expect(previousWatcher?.disposed).toBe(true);
-      expect(watcherFor(linked)).toBeDefined();
-    });
+    await waitForRewatch(previousWatcher!, multiple ? [root, linked] : [root, other.uri.fsPath, linked]);
     expect(api.commitsTree.git?.root).toBe(root);
     expect(state.get(key)).toBe(linked);
     expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 復元先の取得失敗');
@@ -602,7 +619,7 @@ describe('選んだ worktree の保存と復元', () => {
       release.resolve();
     }
     // 起動側の処理が監視を張り直すまで待ってから、再選択と通知がないことを確かめる。
-    await waitFor(() => expect(previousWatcher?.disposed).toBe(true));
+    await waitForRewatch(previousWatcher!, [root, other.uri.fsPath, linked]);
     expect(api.commitsTree.git?.root).toBe(other.uri.fsPath);
     expect(state.get(key)).toBeUndefined();
     expect(pick).toHaveBeenCalledOnce();
@@ -638,29 +655,31 @@ describe('選んだ worktree の保存と復元', () => {
   });
 
   it('選択中の外部 worktree がフォルダに加わったら、選択を保って保存を消す', async () => {
-    const { linked, state, start } = await fixture();
+    const { root, linked, state, start } = await fixture();
     await state.update(key, linked);
     const api = await start(linked);
+    const previousWatcher = await waitForWatcher(linked);
     const added = workspaceFolder(linked, 1);
     workspace.workspaceFolders.push(added);
     foldersChanged.fire({ added: [added], removed: [] });
     await waitFor(() => expect(state.get(key)).toBeUndefined());
+    await waitForRewatch(previousWatcher, [root, linked]);
     expect(api.commitsTree.git?.root).toBe(linked);
     expect(pick).not.toHaveBeenCalled();
   });
 
   it('フォルダ変更で引き継いだ外部選択の再読込に失敗しても、一度だけ通知して追加フォルダを監視する', async () => {
-    const { linked, state, start } = await fixture();
+    const { root, linked, state, start } = await fixture();
     await state.update(key, linked);
     const api = await start(linked);
-    await waitFor(() => expect(watcherFor(linked)).toBeDefined());
+    const previousWatcher = await waitForWatcher(linked);
     const other = workspaceFolder((await repository()).directory, 1);
     workspace.workspaceFolders.push(other);
     await failSelectionLoad(linked, 'head', '再読込の失敗');
     foldersChanged.fire({ added: [other], removed: [] });
 
     await waitFor(() => expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 再読込の失敗'));
-    await vi.waitFor(() => expect(watcherFor(other.uri.fsPath)).toBeDefined());
+    await waitForRewatch(previousWatcher, [root, other.uri.fsPath, linked]);
     expect(window.showErrorMessage).toHaveBeenCalledOnce();
     expect(api.commitsTree.git?.root).toBe(linked);
     expect(state.get(key)).toBe(linked);
@@ -763,7 +782,7 @@ describe('選んだ worktree の保存と復元', () => {
     const { root, linked, state, start, uri } = await fixture();
     await state.update(key, linked);
     const api = await start(linked);
-    await waitFor(() => expect(watcherFor(linked)).toBeDefined());
+    await waitForWatcher(linked);
     const entered = deferred<void>();
     const release = deferred<void>();
     const deleting = deferred<void>();
@@ -786,6 +805,7 @@ describe('選んだ worktree の保存と復元', () => {
       refreshed = true;
     });
     await entered.promise;
+    let previousWatcher: ReturnType<typeof watcherFor>;
     try {
       await rm(linked, { recursive: true });
       const added = workspaceFolder(await temporaryDirectory(), 1);
@@ -796,12 +816,16 @@ describe('選んだ worktree の保存と復元', () => {
       // 古い更新は、新しい検出が始めた削除の完了を待たずに終わる。
       await vi.waitFor(() => expect(refreshed).toBe(true));
       expect(state.get(key)).toBe(linked);
+      // 削除の待機を解除する前に、張り直し前の監視を取得する。
+      previousWatcher = watcherFor(root);
+      expect(previousWatcher).toBeDefined();
     } finally {
       release.resolve();
       finishDeletion.resolve();
       await refresh;
     }
     await waitFor(() => expect(state.get(key)).toBeUndefined());
+    await waitForRewatch(previousWatcher!, [root]);
     expect(api.commitsTree.git?.root).toBe(root);
     expect(await api.resolveDocumentRef(uri)).toBeUndefined();
     expect(window.showErrorMessage).not.toHaveBeenCalled();
@@ -841,6 +865,8 @@ describe('選んだ worktree の保存と復元', () => {
     }
     await state.update(key, linked);
     const api = await start(linked);
+    // 再検証だけを失敗させるため、起動時に最後に監視される外部 worktree の登録を待つ。
+    const previousWatcher = await waitForWatcher(linked);
     const resolve = GitClient.resolve.bind(GitClient);
     const directories = gitMethods('directories', [root, linked]);
     const failure = new Error('再検証のタイムアウト');
@@ -858,6 +884,7 @@ describe('選んだ worktree の保存と復元', () => {
       workspace.workspaceFolders.push(added);
       foldersChanged.fire({ added: [added], removed: [] });
       await waitFor(() => expect(api.commitsTree.git?.root).toBe(fallback));
+      await waitForRewatch(previousWatcher, [fallback]);
     } else {
       await commands.executeCommand(`vsreview.${trigger}`);
     }
@@ -870,6 +897,7 @@ describe('選んだ worktree の保存と復元', () => {
     expect(api.commitsTree.git?.root).toBe(fallback);
     expect(state.get(key)).toBe(linked);
     await start(linked);
+    await waitForWatcher(linked);
   });
 
   it('選択が同じでも別リポジトリに置き換わった外部 worktree を外し、エディタの状態を更新する', async () => {
@@ -1021,6 +1049,10 @@ describe('選んだ worktree の保存と復元', () => {
       await reuseUncommittedSnapshot(linked);
     }
     const api = await start(root);
+    if (folderChange) {
+      // 先の選択が作る監視を取得できるよう、起動時に唯一のルートの監視登録を待つ。
+      await waitForWatcher(root);
+    }
     const other = workspaceFolder((await repository()).directory, 1);
     const entered = deferred<void>();
     const release = deferred<void>();
@@ -1044,8 +1076,19 @@ describe('選んだ worktree の保存と復元', () => {
     choose(linked);
     const first = commands.executeCommand('vsreview.selectRepository');
     await entered.promise;
+    const releaseReload = deferred<void>();
+    let previousWatcher: ReturnType<typeof watcherFor>;
     try {
       if (folderChange) {
+        // フォルダ変更イベントは処理の完了を返さない。再読込を止めて、その後の監視の張り直しを待たせる。
+        const reload = api.commitsTree.reload.bind(api.commitsTree);
+        const reloading = vi.spyOn(api.commitsTree, 'reload').mockImplementationOnce(async (options) => {
+          try {
+            await reload(options);
+          } finally {
+            await releaseReload.promise;
+          }
+        });
         // 既知集合の変化によるエディタ同期まで待ってから、先の取得を解放する。
         commands.executeCommand.mockClear();
         workspace.workspaceFolders.push(other);
@@ -1053,6 +1096,7 @@ describe('選んだ worktree の保存と復元', () => {
         await waitFor(() =>
           expect(commands.executeCommand).toHaveBeenCalledWith('setContext', 'vsreview.isReviewDocument', false),
         );
+        await waitFor(() => expect(reloading).toHaveBeenCalled());
       } else {
         workspace.workspaceFolders.push(other);
         choose(other.uri.fsPath);
@@ -1060,7 +1104,19 @@ describe('選んだ worktree の保存と復元', () => {
       }
     } finally {
       release.resolve();
-      await first;
+      try {
+        await first;
+        if (folderChange) {
+          // 再読込の待機を解除する前に、張り直し前の監視を取得する。
+          previousWatcher = watcherFor(linked);
+          expect(previousWatcher).toBeDefined();
+        }
+      } finally {
+        releaseReload.resolve();
+      }
+    }
+    if (folderChange) {
+      await waitForRewatch(previousWatcher!, [root, other.uri.fsPath, linked]);
     }
     if (reloadFails) {
       await waitFor(() => expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 再読込の失敗'));
@@ -1086,23 +1142,30 @@ describe('選んだ worktree の保存と復元', () => {
     workspace.workspaceFolders.push(other);
     await state.update(key, linked);
     const api = await start(linked);
+    // 選び直し前の監視を取得できるよう、起動時に最後に監視される外部 worktree の登録を待つ。
+    await waitForWatcher(linked);
 
     const entered = deferred<void>();
     const release = deferred<void>();
+    const releaseFallback = deferred<void>();
     const head = gitMethods('head', [original.uri.fsPath, linked, other.uri.fsPath]);
     let failed = false;
     vi.spyOn(GitClient.prototype, 'head').mockImplementation(async function (this: GitClient) {
-      if (this.root === other.uri.fsPath && !failed) {
-        failed = true;
-        entered.resolve();
-        await release.promise;
-        throw new Error('引き継いだ選択の失敗');
+      if (this.root === other.uri.fsPath) {
+        if (!failed) {
+          failed = true;
+          entered.resolve();
+          await release.promise;
+          throw new Error('引き継いだ選択の失敗');
+        }
+        await releaseFallback.promise;
       }
       return head.get(this.root)!();
     });
     choose(other.uri.fsPath);
     const selected = commands.executeCommand('vsreview.selectRepository');
     await entered.promise;
+    let previousWatcher: ReturnType<typeof watcherFor>;
     try {
       workspace.workspaceFolders = [other];
       foldersChanged.fire({ added: [], removed: [original] });
@@ -1110,9 +1173,17 @@ describe('選んだ worktree の保存と復元', () => {
       await waitFor(async () => expect(await api.resolveDocumentRef(uri)).toBeUndefined());
     } finally {
       release.resolve();
-      await selected;
+      try {
+        await selected;
+        // 選び直しの待機を解除する前に、張り直し前の監視を取得する。
+        previousWatcher = watcherFor(other.uri.fsPath);
+        expect(previousWatcher).toBeDefined();
+      } finally {
+        releaseFallback.resolve();
+      }
     }
     await waitFor(() => expect(api.commitsTree.git?.root).toBe(other.uri.fsPath));
+    await waitForRewatch(previousWatcher!, [other.uri.fsPath]);
     expect(state.get(key)).toBeUndefined();
     expect(pick).toHaveBeenCalledOnce();
     expect(window.showErrorMessage).not.toHaveBeenCalled();
@@ -1125,6 +1196,7 @@ describe('選んだ worktree の保存と復元', () => {
     const { linked, state, start, uri } = await fixture();
     await state.update(key, linked);
     const api = await start(linked);
+    const previousWatcher = await waitForWatcher(linked);
     // ディスクに残った worktree も、一覧元がなくなれば許可を外す。
     if (failed) {
       vi.spyOn(state, 'update').mockRejectedValueOnce(new Error('削除失敗'));
@@ -1134,14 +1206,18 @@ describe('選んだ worktree の保存と復元', () => {
     workspace.workspaceFolders = [other];
     foldersChanged.fire({ added: [other], removed: [removed] });
     await waitFor(() => expect(api.commitsTree.git?.root).toBe(other.uri.fsPath));
+    await waitForRewatch(previousWatcher, [other.uri.fsPath]);
     expect(await api.resolveDocumentRef(uri)).toBeUndefined();
     if (failed) {
       expect(state.get(key)).toBe(linked);
       expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 削除失敗');
       // 自動選択による保存に頼らず、再検証そのものが削除を再試行する。
+      const nextWatcher = watcherFor(other.uri.fsPath);
+      expect(nextWatcher).toBeDefined();
       workspace.workspaceFolders = [];
       foldersChanged.fire({ added: [], removed: [other] });
       await waitFor(() => expect(api.commitsTree.git).toBeUndefined());
+      await waitForRewatch(nextWatcher!, []);
       expect(window.showErrorMessage).toHaveBeenCalledOnce();
     }
     expect(state.get(key)).toBeUndefined();
