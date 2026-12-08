@@ -1,4 +1,6 @@
 import {
+  E2E_EXTERNAL_WORKTREE_BRANCH,
+  E2E_EXTERNAL_WORKTREE_FILE,
   E2E_SCREEN_WIDTH,
   E2E_SCREEN_HEIGHT,
   E2E_PULL_REQUEST_NUMBER,
@@ -62,6 +64,8 @@ const fixture = screenshots
       pullRequestTitle: 'E2E PR review',
       worktreeName: 'agent worktree 日本',
       branchName: 'review-agent',
+      externalWorktreeName: '外部レビュー 日本',
+      externalBranchName: E2E_EXTERNAL_WORKTREE_BRANCH,
     };
 const project = process.cwd();
 await mkdir('.scratch', { recursive: true });
@@ -199,6 +203,23 @@ if (files.length === 0) {
 await chmod(fakeClaude, 0o755);
 const worktree = join(scratch, fixture.worktreeName);
 git('worktree', 'add', '-b', fixture.branchName, worktree, 'HEAD');
+const externalWorktree = fixture.externalWorktreeName && join(scratch, fixture.externalWorktreeName);
+// 撮影用の履歴と候補を変えないよう、追加の worktree は通常 E2E でだけ作る。
+if (externalWorktree) {
+  try {
+    git('worktree', 'list', '--porcelain', '-z');
+  } catch (error) {
+    throw new Error('git worktree list --porcelain -z の実行に失敗しました（Git 2.36 以降が必要です）', {
+      cause: error,
+    });
+  }
+  git('worktree', 'add', '-b', fixture.externalBranchName, externalWorktree, 'HEAD');
+  const reviewFile = join(externalWorktree, E2E_EXTERNAL_WORKTREE_FILE);
+  await writeFile(reviewFile, 'external review\n');
+  await commitAll(externalWorktree, 'external review target');
+  // 差分を開くときに作業ツリーのファイルを使わず、コミットの内容を読ませる。
+  await rm(reviewFile);
+}
 // インストールやネットワークを使わず、pnpm のパッケージ別リンクを再現する。
 const dependency = join(worktree, 'node_modules/.pnpm/nm-dependency/node_modules/nm-dependency');
 await mkdir(dependency, { recursive: true });
@@ -289,6 +310,7 @@ try {
     VSREVIEW_E2E_CLAUDE_LOG: join(scratch, 'claude.json'),
     VSREVIEW_E2E_PULL_REQUEST: JSON.stringify(pullRequest),
     VSREVIEW_E2E_USER_DATA: userData,
+    VSREVIEW_E2E_EXTERNAL_WORKTREE: externalWorktree,
     VSREVIEW_E2E_SCREENSHOT_DIR: screenshots ? screenshotDir : undefined,
     VSREVIEW_E2E_RESULT: join(scratch, 'result.json'),
     ELECTRON_RUN_AS_NODE: undefined,
@@ -364,7 +386,7 @@ try {
     }
   } else {
     process.stdout.write(
-      'E2E passed: worktree amend auto-refresh / commits / working-tree diff / revision archives / deleted-file TypeScript definition / comments / PR tree / PR question export / Markdown / clipboard / explanations\n',
+      'E2E passed: worktree amend auto-refresh / commits / working-tree diff / revision archives / deleted-file TypeScript definition / comments / PR tree / PR question export / Markdown / clipboard / explanations / external worktree selection\n',
     );
   }
 } finally {
