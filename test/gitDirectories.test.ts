@@ -3,9 +3,7 @@ import { join, normalize } from 'node:path';
 import { realpath, rm, writeFile } from 'node:fs/promises';
 import { GitClient, runGit } from '../src/git/client';
 import { repository, temporaryDirectory } from './fixtures';
-import { commitAll, gitAsAuthor } from './gitFixtures';
-
-const worktreeFlags = { detached: false, bare: false, locked: false, prunable: false };
+import { commitAll, gitAsAuthor, worktreeFlags } from './gitFixtures';
 
 async function worktreesWithRealPaths(git: GitClient) {
   return Promise.all(

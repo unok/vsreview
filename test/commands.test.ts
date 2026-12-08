@@ -16,6 +16,7 @@ import {
   extensionContext,
   repository,
   accessFor,
+  temporaryDirectory,
   MemoryState,
   reviewComment,
   pullRequestReview,
@@ -30,9 +31,9 @@ import type * as vscode from 'vscode';
 import { targetFromComment } from '../src/core/documents';
 import { activate } from '../src/extension';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFile, writeFile, rm } from 'node:fs/promises';
-import { join } from 'node:path';
-import { commitAll } from './gitFixtures';
+import { readFile, writeFile, rm, symlink } from 'node:fs/promises';
+import { basename, join } from 'node:path';
+import { commitAll, gitAsAuthor, worktreeFlags } from './gitFixtures';
 import { ReviewComments } from '../src/ui/comments';
 import { ReviewDiff } from '../src/ui/diff';
 import { CommitsTree, CommentsTree, COMMIT_PAGE_SIZE } from '../src/ui/trees';
@@ -57,9 +58,11 @@ import {
   textDocument,
   window,
   pick,
+  QuickPickItemKind,
   globalConfiguration,
   workspaceConfiguration,
   workspace,
+  foldersChanged,
   Uri,
   watchers,
   warning,
@@ -418,6 +421,13 @@ describe('commands', () => {
     }
   });
   describe('レビューコマンド', () => {
+    function pickRepositoryAt(index: number, onPick?: () => void): void {
+      pick.mockImplementationOnce((items) => {
+        onPick?.();
+        return Promise.resolve((items as unknown[])[index]);
+      });
+    }
+
     async function setupRangeCommentCommands() {
       const { directory, git } = await repository();
       await writeFile(join(directory, 'file'), 'one');
@@ -923,7 +933,10 @@ describe('commands', () => {
       pick.mockResolvedValueOnce(undefined);
       await selectRepository(access, commits);
       expect(commits.git).toBeUndefined();
-      expect(pick).toHaveBeenCalledWith(expect.any(Array), { title: 'リポジトリを選択' });
+      expect(pick).toHaveBeenCalledWith(expect.any(Array), {
+        title: 'リポジトリを選択',
+        matchOnDescription: true,
+      });
       pick.mockResolvedValueOnce({ root: third.directory });
       await selectRepository(access, commits);
       expect(commits.git?.root).toBe(third.directory);
@@ -931,15 +944,527 @@ describe('commands', () => {
       await selectRepository(access, commits);
       expect(commits.git?.root).toBe(third.directory);
       workspace.workspaceFolders = folders([second.directory]);
-      await selectRepository(access, commits);
+      pick.mockClear();
+      await selectRepository(access, commits, { includeWorktrees: true });
       expect(commits.git?.root).toBe(second.directory);
+      expect(pick).not.toHaveBeenCalled();
       workspace.workspaceFolders = [];
-      await selectRepository(access, commits);
+      await selectRepository(access, commits, { includeWorktrees: true });
+      expect(pick).not.toHaveBeenCalled();
       expect(commits.git).toBeUndefined();
       expect(window.showInformationMessage).toHaveBeenCalledWith(
         'VSReview: ワークスペースに Git リポジトリがありません',
       );
     });
+
+    it('起動時は単一ルートを自動選択し、明示選択では外部 worktree を表示して監視する', async () => {
+      const { directory } = await repository();
+      await writeFile(join(directory, 'file'), 'one');
+      await commitAll(directory, 'one');
+      const parent = await temporaryDirectory();
+      const agent = join(parent, 'agent $(warning)\n 日本');
+      const check = join(parent, 'check');
+      await runGit(directory, ['worktree', 'add', '-b', 'agent/$(fix)', agent]);
+      try {
+        await runGit(directory, ['worktree', 'add', '--detach', check]);
+        try {
+          const listing = vi.spyOn(GitClient.prototype, 'worktrees');
+          workspace.workspaceFolders = [workspaceFolder(directory)];
+          const api = (await activate(extensionContext()))!;
+          await waitFor(() => expect(api.commitsTree.git?.root).toBe(directory));
+          expect(listing).not.toHaveBeenCalled();
+          expect(pick).not.toHaveBeenCalled();
+          const head = (await new GitClient(directory).head())!;
+          const runSelectRepository = () => commands.executeCommand('vsreview.selectRepository');
+          const expected = [
+            { label: basename(directory), description: directory },
+            { label: '他の worktree', kind: QuickPickItemKind.Separator },
+            { label: 'agent/\\$(fix)', description: agent.replace('$(warning)\n', '\\$(warning)') },
+            { label: `detached HEAD (${head.slice(0, 8)})`, description: check },
+          ];
+          pickRepositoryAt(2);
+          await runSelectRepository();
+          expect(pick.mock.lastCall?.[0]).toEqual(expected.map((item): unknown => expect.objectContaining(item)));
+          expect(api.commitsTree.git?.root).toBe(agent);
+          expect(watchers.some(({ pattern, disposed }) => !disposed && pattern.baseUri.fsPath === agent)).toBe(true);
+          pick.mockClear();
+          pick.mockResolvedValueOnce(undefined);
+          await runSelectRepository();
+          expect(pick.mock.lastCall?.[0]).toEqual(expected.map((item): unknown => expect.objectContaining(item)));
+          expect(api.commitsTree.git?.root).toBe(agent);
+          pickRepositoryAt(0);
+          await runSelectRepository();
+          expect(api.commitsTree.git?.root).toBe(directory);
+          const alias = join(parent, 'alias');
+          await symlink(check, alias, 'dir');
+          const entries = await new GitClient(directory).worktrees();
+          const detached = entries.find(({ path }) => path === check)!;
+          listing.mockResolvedValue([
+            ...entries.filter(({ path }) => path !== check),
+            { ...detached, detached: false },
+            { ...detached, detached: false, path: alias },
+          ]);
+          workspace.workspaceFolders = [directory, agent].map(workspaceFolder);
+          pickRepositoryAt(3);
+          await runSelectRepository();
+          expect(pick.mock.lastCall?.[0]).toEqual([
+            expect.objectContaining({ description: directory }),
+            expect.objectContaining({
+              label: basename(agent).replace('$(warning)\n', '\\$(warning)'),
+              description: agent.replace('$(warning)\n', '\\$(warning)'),
+              root: agent,
+            }),
+            expect.objectContaining({ label: '他の worktree', kind: QuickPickItemKind.Separator }),
+            expect.objectContaining({ label: 'ブランチ不明', description: check }),
+          ]);
+          expect(api.commitsTree.git?.root).toBe(check);
+          pickRepositoryAt(1);
+          await runSelectRepository();
+          expect(api.commitsTree.git?.root).toBe(agent);
+          expect(window.showErrorMessage).not.toHaveBeenCalled();
+        } finally {
+          await runGit(directory, ['worktree', 'remove', '--force', check]);
+        }
+      } finally {
+        await runGit(directory, ['worktree', 'remove', '--force', agent]);
+      }
+    });
+
+    it.each([
+      { name: '読み込み中の外部 worktree の一覧元を外すと、残ったルートを表示する', external: true, keep: true },
+      { name: '読み込み中のワークスペースルートを外すと、残ったルートを表示する', external: false, keep: true },
+      { name: '読み込み中のワークスペースルートを外して候補がなくなると、未選択にする', external: false, keep: false },
+    ])('$name', async ({ external, keep }) => {
+      const { directory } = await repository();
+      const { directory: other } = await repository();
+      await gitAsAuthor(directory, ['commit', '--allow-empty', '-m', 'initial']);
+      const linked = join(await temporaryDirectory(), 'linked');
+      if (external) {
+        await runGit(directory, ['worktree', 'add', '--detach', linked]);
+      }
+      const target = external ? linked : directory;
+      const started = deferred<void>();
+      const release = deferred<void>();
+      const targetGit = new GitClient(target);
+      const log = targetGit.log.bind(targetGit);
+      vi.spyOn(targetGit, 'log').mockImplementationOnce(async (...args) => {
+        started.resolve();
+        await release.promise;
+        return log(...args);
+      });
+      const access = await accessFor(other, (root) => (root === target ? targetGit : new GitClient(root)));
+      const tree = new CommitsTree(() => [], access, new ChangedFiles(access));
+      disposeAfter(tree);
+      await tree.select(access.client(other));
+      workspace.workspaceFolders = [other, directory].map(workspaceFolder);
+      pickRepositoryAt(external ? 3 : 1);
+      const pending = selectRepository(access, tree, { includeWorktrees: external });
+      try {
+        await started.promise;
+        expect(tree.git?.root).toBe(other);
+        workspace.workspaceFolders = keep ? [workspaceFolder(other)] : [];
+        await selectRepository(access, tree, { preserveSelection: true });
+        expect(access.isKnown(target)).toBe(false);
+        release.resolve();
+        await pending;
+        expect(tree.git?.root).toBe(keep ? other : undefined);
+        expect(await tree.getChildren()).toEqual([]);
+      } finally {
+        release.resolve();
+        await pending;
+        if (external) {
+          await runGit(directory, ['worktree', 'remove', '--force', linked]);
+        }
+      }
+    });
+
+    it.each([
+      {
+        name: '外部 worktree の一覧取得に失敗し、唯一の候補を選ぶとワークスペースのルートに戻る',
+        error: '一覧取得に失敗',
+        choose: true,
+      },
+      {
+        name: '外部 worktree の一覧取得に失敗しても、候補をキャンセルすると選択を維持する',
+        error: '一覧取得に失敗',
+        choose: false,
+      },
+      {
+        name: '外部候補がなく、唯一の候補をキャンセルすると通知せず外部 worktree の選択を維持する',
+        error: undefined,
+        choose: false,
+      },
+    ])('$name', async ({ error, choose }) => {
+      const { directory } = await repository();
+      await gitAsAuthor(directory, ['commit', '--allow-empty', '-m', 'initial']);
+      const linked = join(await temporaryDirectory(), 'linked');
+      await runGit(directory, ['worktree', 'add', '--detach', linked]);
+      try {
+        workspace.workspaceFolders = [workspaceFolder(directory)];
+        const api = (await activate(extensionContext()))!;
+        await waitFor(() => expect(api.commitsTree.git?.root).toBe(directory));
+        pickRepositoryAt(2);
+        await commands.executeCommand('vsreview.selectRepository');
+        expect(api.commitsTree.git?.root).toBe(linked);
+
+        pick.mockClear();
+        const listing = vi.spyOn(GitClient.prototype, 'worktrees');
+        if (error) {
+          listing.mockRejectedValue(new Error(error));
+        } else {
+          // 再検証では既知性を確認でき、後続の候補取得で外部 worktree が見つからない場合。
+          listing.mockResolvedValueOnce(await new GitClient(directory).worktrees()).mockResolvedValue([]);
+        }
+        if (choose) {
+          pickRepositoryAt(0);
+        } else {
+          pick.mockResolvedValueOnce(undefined);
+        }
+        await commands.executeCommand('vsreview.selectRepository');
+
+        if (error) {
+          expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(`VSReview: ${error}`);
+        } else {
+          expect(window.showErrorMessage).not.toHaveBeenCalled();
+        }
+        expect(pick).toHaveBeenCalledExactlyOnceWith(
+          [{ label: basename(directory), description: directory, root: directory }],
+          { title: 'リポジトリを選択', matchOnDescription: true },
+        );
+        expect(api.commitsTree.git?.root).toBe(choose ? directory : linked);
+      } finally {
+        await runGit(directory, ['worktree', 'remove', '--force', linked]);
+      }
+    });
+
+    it('外部候補がなく唯一のルートを選択中なら、候補を表示せず Commits を再読み込みする', async () => {
+      const { directory, git } = await repository();
+      workspace.workspaceFolders = [workspaceFolder(directory)];
+      const api = (await activate(extensionContext()))!;
+      await waitFor(() => expect(api.commitsTree.git?.root).toBe(directory));
+      expect(await api.commitsTree.getChildren()).toEqual([]);
+
+      await gitAsAuthor(directory, ['commit', '--allow-empty', '-m', 'initial']);
+      await commands.executeCommand('vsreview.selectRepository');
+
+      expect(pick).not.toHaveBeenCalled();
+      expect(await api.commitsTree.getChildren()).toMatchObject([
+        { kind: 'commit', repo: directory, commit: { hash: await git.head() } },
+      ]);
+    });
+
+    it('外部 worktree を選択中の手動更新は候補を表示せず、その worktree の Commits を再読み込みする', async () => {
+      const { directory } = await repository();
+      await gitAsAuthor(directory, ['commit', '--allow-empty', '-m', 'initial']);
+      const linked = join(await temporaryDirectory(), 'linked');
+      await runGit(directory, ['worktree', 'add', '--detach', linked]);
+      try {
+        workspace.workspaceFolders = [workspaceFolder(directory)];
+        const api = (await activate(extensionContext()))!;
+        await waitFor(() => expect(api.commitsTree.git?.root).toBe(directory));
+        pickRepositoryAt(2);
+        await commands.executeCommand('vsreview.selectRepository');
+        expect(api.commitsTree.git?.root).toBe(linked);
+        pick.mockClear();
+
+        await gitAsAuthor(linked, ['commit', '--allow-empty', '-m', 'later']);
+        const latest = {
+          kind: 'commit',
+          repo: linked,
+          commit: { hash: await new GitClient(linked).head() },
+        };
+        expect((await api.commitsTree.getChildren()).find((node) => node.kind === 'commit')).not.toMatchObject(latest);
+        await commands.executeCommand('vsreview.refresh');
+
+        expect(pick).not.toHaveBeenCalled();
+        expect(api.commitsTree.git?.root).toBe(linked);
+        expect((await api.commitsTree.getChildren()).find((node) => node.kind === 'commit')).toMatchObject(latest);
+      } finally {
+        await runGit(directory, ['worktree', 'remove', '--force', linked]);
+      }
+    });
+
+    it('候補の取得中に後続の選択が始まると、古い選択は取得失敗を通知せず候補も表示しない', async () => {
+      const first = await repository();
+      const second = await repository();
+      workspace.workspaceFolders = [first.directory, second.directory].map(workspaceFolder);
+      const access = await accessFor(first.directory, (root) => (root === first.directory ? first.git : second.git));
+      const tree = new CommitsTree(() => [], access, new ChangedFiles(access));
+      disposeAfter(tree);
+      const started = deferred<void>();
+      const listing = deferred<never>();
+      vi.spyOn(first.git, 'worktrees').mockImplementationOnce(() => {
+        started.resolve();
+        return listing.promise;
+      });
+
+      const pending = selectRepository(access, tree, { includeWorktrees: true });
+      try {
+        await started.promise;
+        pickRepositoryAt(1);
+        await selectRepository(access, tree);
+      } finally {
+        listing.reject(new Error('一覧取得に失敗'));
+        await pending;
+      }
+
+      expect(window.showErrorMessage).not.toHaveBeenCalled();
+      expect(pick).toHaveBeenCalledTimes(1);
+      expect(tree.git?.root).toBe(second.directory);
+    });
+
+    it.each([
+      { includeWorktrees: false, fails: true },
+      { includeWorktrees: true, fails: false },
+      { includeWorktrees: true, fails: true },
+    ])(
+      '複数ルートの候補を表示する（明示選択: $includeWorktrees、一覧取得失敗: $fails）',
+      async ({ includeWorktrees, fails }) => {
+        const first = await repository();
+        const second = await repository();
+        const other = await temporaryDirectory();
+        const firstListing = vi.spyOn(first.git, 'worktrees').mockResolvedValue([]);
+        if (fails) {
+          firstListing.mockRejectedValue(new Error('一覧取得に失敗'));
+        }
+        const secondListing = vi.spyOn(second.git, 'worktrees').mockResolvedValue([{ ...worktreeFlags, path: other }]);
+        workspace.workspaceFolders = [first.directory, second.directory].map(workspaceFolder);
+        const access = await accessFor(first.directory, (root) => (root === first.directory ? first.git : second.git));
+        const tree = new CommitsTree(() => [], access, new ChangedFiles(access));
+        disposeAfter(tree);
+        pickRepositoryAt(1);
+        await selectRepository(access, tree, { includeWorktrees });
+        expect(tree.git?.root).toBe(second.directory);
+        expect(access.all()).toEqual([first.directory, second.directory]);
+        const items = [first.directory, second.directory].map((root): unknown =>
+          expect.objectContaining({ label: basename(root), description: root }),
+        );
+        if (includeWorktrees) {
+          items.push(
+            expect.objectContaining({ label: '他の worktree', kind: QuickPickItemKind.Separator }),
+            expect.objectContaining({ label: 'ブランチ不明', description: other }),
+          );
+        } else {
+          expect(firstListing).not.toHaveBeenCalled();
+          expect(secondListing).not.toHaveBeenCalled();
+        }
+        if (includeWorktrees && fails) {
+          expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith('VSReview: 一覧取得に失敗');
+        } else {
+          expect(window.showErrorMessage).not.toHaveBeenCalled();
+        }
+        expect(pick.mock.lastCall?.[0]).toEqual(items);
+      },
+    );
+
+    it.each([
+      ['外部 worktree が残っていれば選択を維持し、候補を表示しない', true, 'linked', undefined],
+      ['外部 worktree が消えていればワークスペースの候補を表示し、選び直せる', false, 'other', ['directory', 'other']],
+    ] as const)('フォルダ変更時の外部 worktree 選択（%s）', async (_case, exists, expectedRoot, expectedPicks) => {
+      const { directory } = await repository();
+      const { directory: other } = await repository();
+      await gitAsAuthor(directory, ['commit', '--allow-empty', '-m', 'initial']);
+      const linked = join(await temporaryDirectory(), 'linked');
+      await runGit(directory, ['worktree', 'add', '--detach', linked]);
+      try {
+        workspace.workspaceFolders = [workspaceFolder(directory)];
+        const api = (await activate(extensionContext()))!;
+        await waitFor(() => expect(api.commitsTree.git?.root).toBe(directory));
+        pickRepositoryAt(2);
+        await commands.executeCommand('vsreview.selectRepository');
+        expect(api.commitsTree.git?.root).toBe(linked);
+        pick.mockClear();
+        if (!exists) {
+          await runGit(directory, ['worktree', 'remove', '--force', linked]);
+          pickRepositoryAt(1);
+        }
+        const added = workspaceFolder(other, 1);
+        workspace.workspaceFolders = [workspaceFolder(directory), added];
+        const roots = { directory, other, linked };
+        const refreshed = deferred<void>();
+        const subscription = api.commitsTree.onDidChangeTreeData(() => {
+          if (api.commitsTree.git?.root === roots[expectedRoot]) {
+            refreshed.resolve();
+          }
+        });
+        disposeAfter(subscription);
+        foldersChanged.fire({ added: [added], removed: [] });
+        await refreshed.promise;
+        if (expectedPicks) {
+          expect(pick.mock.lastCall?.[0]).toEqual(
+            expectedPicks.map((root): unknown => expect.objectContaining({ root: roots[root] })),
+          );
+        } else {
+          expect(pick).not.toHaveBeenCalled();
+        }
+      } finally {
+        if (exists) {
+          await runGit(directory, ['worktree', 'remove', '--force', linked]);
+        }
+      }
+    });
+
+    it.each([
+      [
+        '候補が消えていれば元の選択を維持し、確認できないことを通知する',
+        { detached: true },
+        false,
+        {
+          label: 'detached HEAD',
+          root: 'directory',
+          knownRoots: ['directory'],
+          error: 'VSReview: 選択した worktree を確認できませんでした',
+        },
+      ],
+      [
+        '再検証中に別の候補が選ばれたら後の選択を維持し、エラーを通知しない',
+        { branch: 'agent/fix' },
+        true,
+        { label: 'agent/fix', root: 'check', knownRoots: ['directory', 'check'], error: undefined },
+      ],
+    ] as const)('表示後の worktree 候補の再検証（%s）', async (_case, attributes, superseded, expected) => {
+      const { directory, git } = await repository();
+      await writeFile(join(directory, 'file'), 'one');
+      await commitAll(directory, 'one');
+      const parent = await temporaryDirectory();
+      const agent = join(parent, 'agent');
+      const check = join(parent, 'check');
+      await runGit(directory, ['worktree', 'add', '--detach', agent]);
+      try {
+        await runGit(directory, ['worktree', 'add', '--detach', check]);
+        try {
+          const entries = [agent, check].map((path) => ({
+            path,
+            ...worktreeFlags,
+            ...attributes,
+          }));
+          const access = await accessFor(directory);
+          const tree = new CommitsTree(() => [], access, new ChangedFiles(access));
+          disposeAfter(tree);
+          await tree.select(git);
+          workspace.workspaceFolders = [workspaceFolder(directory)];
+          const validation = deferred<typeof entries>();
+          const started = deferred<void>();
+          let validatingFirstPick = false;
+          vi.spyOn(GitClient.prototype, 'worktrees').mockImplementation(async () => {
+            if (validatingFirstPick) {
+              started.resolve();
+              return validation.promise;
+            }
+            return entries;
+          });
+          pickRepositoryAt(2, () => {
+            validatingFirstPick = true;
+          });
+          const pending = selectRepository(access, tree, { includeWorktrees: true });
+          await started.promise;
+          expect((pick.mock.lastCall?.[0] as unknown[]).slice(2)).toEqual(
+            [agent, check].map((description): unknown =>
+              expect.objectContaining({ label: expected.label, description }),
+            ),
+          );
+          if (superseded) {
+            validatingFirstPick = false;
+            pickRepositoryAt(3);
+            await selectRepository(access, tree, { includeWorktrees: true });
+          }
+          validation.resolve(superseded ? entries : []);
+          await pending;
+          const roots = { directory, check };
+          expect(tree.git?.root).toBe(roots[expected.root]);
+          expect(access.all()).toEqual(expected.knownRoots.map((root) => roots[root]));
+          if (expected.error) {
+            expect(window.showErrorMessage).toHaveBeenCalledExactlyOnceWith(expected.error);
+          } else {
+            expect(window.showErrorMessage).not.toHaveBeenCalled();
+          }
+        } finally {
+          await runGit(directory, ['worktree', 'remove', '--force', check]);
+        }
+      } finally {
+        await runGit(directory, ['worktree', 'remove', '--force', agent]);
+      }
+    });
+    it('後続の選択をキャンセルしても読み込み中だった選択に PR・コメント・監視が追従する', async () => {
+      const { directory, git } = await repository();
+      await writeFile(join(directory, 'file'), 'one');
+      await commitAll(directory, 'initial');
+      const linked = join(await temporaryDirectory(), 'linked');
+      await runGit(directory, ['worktree', 'add', '--detach', linked]);
+      const releaseLog = deferred<void>();
+      let pending: Thenable<unknown> | undefined;
+      try {
+        const [commit] = await git.log(0, 1);
+        const parent = await git.parent(commit!);
+        const saved = {
+          ...reviewComment,
+          repoRoot: linked,
+          commit: commit!.hash,
+          parent,
+          path: 'file',
+          status: 'A' as const,
+          startLine: 1,
+          endLine: 1,
+        };
+        delete saved.oldPath;
+        const state = new MemoryState();
+        state.value = serialize([saved]);
+        const listedRoots: string[] = [];
+        vi.spyOn(GhClient.prototype, 'list').mockImplementation(function (this: GhClient) {
+          listedRoots.push(this.root);
+          return Promise.resolve([]);
+        });
+        workspace.workspaceFolders = [workspaceFolder(directory)];
+        const api = (await activate(extensionContext(state)))!;
+        await waitFor(() => expect(listedRoots.at(-1)).toBe(directory));
+        const started = deferred<void>();
+        const linkedGit = new GitClient(linked);
+        const linkedLog = linkedGit.log.bind(linkedGit);
+        const workspaceLog = git.log.bind(git);
+        vi.spyOn(GitClient.prototype, 'log').mockImplementation(async function (this: GitClient, ...args) {
+          if (this.root === linked) {
+            started.resolve();
+            await releaseLog.promise;
+            return linkedLog(...args);
+          }
+          return workspaceLog(...args);
+        });
+        pickRepositoryAt(2);
+        pending = commands.executeCommand('vsreview.selectRepository');
+        await started.promise;
+        pick.mockResolvedValueOnce(undefined);
+        await commands.executeCommand('vsreview.selectRepository');
+        expect(api.commitsTree.git?.root).toBe(directory);
+        const priorWatchers = watchers.filter(({ disposed }) => !disposed);
+        const uri = revisionUri({ repo: linked, commit: commit!, parent, file: { path: 'file', status: 'A' } }, 'new');
+        docs.push(textDocument(uri, 'one'));
+
+        releaseLog.resolve();
+        await pending;
+        expect(api.commitsTree.git?.root).toBe(linked);
+        expect(listedRoots.at(-1)).toBe(linked);
+        expect(
+          threads.some(
+            (thread) =>
+              thread.uri.toString() === uri.toString() &&
+              thread.comments.some((comment) => comment.body === saved.body),
+          ),
+        ).toBe(true);
+        expect(priorWatchers.length).toBeGreaterThan(0);
+        expect(priorWatchers.every(({ disposed }) => disposed)).toBe(true);
+        const { gitDir } = await new GitClient(linked).directories();
+        expect(
+          watchers.some(
+            ({ pattern, disposed }) => !disposed && pattern.baseUri.fsPath === gitDir && pattern.pattern === 'HEAD',
+          ),
+        ).toBe(true);
+      } finally {
+        releaseLog.resolve();
+        await pending;
+        await runGit(directory, ['worktree', 'remove', '--force', linked]);
+      }
+    });
+
     it('登録コマンドから更新・移動・保存・出力を行い、書き換え済みコメントを削除する', async () => {
       const { directory } = await repository();
       for (const path of ['a', 'b']) {

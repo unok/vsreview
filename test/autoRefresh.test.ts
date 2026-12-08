@@ -561,7 +561,8 @@ describe('autoRefresh', () => {
     const linked = join(await temporaryDirectory(), 'linked');
     await runGit(directory, ['worktree', 'add', '--detach', linked]);
     try {
-      const access = await accessFor(linked);
+      const access = await accessFor(directory);
+      await access.rememberWorktree(linked);
       const commits = new CommitsTree(() => [], access, new ChangedFiles(access));
       const capture = vi.fn((git: GitClient) => createUncommittedChanges(git, '2026-11-15T00:00:00Z'));
       const auto = new AutoRefresh(access, commits, rewritten, documents, capture);
@@ -594,7 +595,7 @@ describe('autoRefresh', () => {
       changed.mockClear();
       emitFileEvent(join(dirs.gitDir, 'index'));
       await waitFor(() => expect(changed).toHaveBeenCalled());
-      expect(capture).toHaveBeenCalledTimes(1);
+      expect(capture.mock.calls.map(([client]) => client.root)).toEqual([linked]);
       expect((await commits.getChildren())[0]).toMatchObject({ changes: { staged: { files: [{ path: 'file' }] } } });
       auto.dispose();
     } finally {

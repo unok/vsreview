@@ -820,7 +820,7 @@ describe('trees', () => {
     expect((await tree.getChildren()).filter((node) => node.kind === 'commit')).toHaveLength(1);
     expect(changed).toHaveBeenCalledTimes(1);
     await expect(tree.select(new GitClient('/outside'))).rejects.toThrow(
-      'ワークスペース外のリポジトリは参照できません',
+      'ワークスペース外の未選択のリポジトリは参照できません',
     );
     expect(tree.git).toBe(client);
     expect(changed).toHaveBeenCalledTimes(1);
