@@ -40,6 +40,83 @@ export function parseLog(output: string): Commit[] {
   }
   return commits;
 }
+
+export interface Worktree {
+  path: string;
+  head?: string;
+  branch?: string;
+  detached: boolean;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
+const WORKTREE_FORMAT_ERROR = 'git worktree list の形式が不正です';
+const WORKTREE_PATH_PREFIX = 'worktree ';
+
+export function parseWorktrees(output: string): Worktree[] {
+  if (!output) {
+    return [];
+  }
+  const separator = '\0\0';
+  if (!output.endsWith(separator)) {
+    throw new Error('git worktree list の出力が不完全です');
+  }
+  return output.slice(0, -separator.length).split(separator).map(parseWorktreeRecord);
+}
+
+function parseWorktreeRecord(record: string): Worktree {
+  const [first, ...attributes] = record.split('\0');
+  if (
+    !first?.startsWith(WORKTREE_PATH_PREFIX) ||
+    first.length === WORKTREE_PATH_PREFIX.length ||
+    record.endsWith('\0')
+  ) {
+    throw new Error(WORKTREE_FORMAT_ERROR);
+  }
+  const worktree: Worktree = {
+    path: first.slice(WORKTREE_PATH_PREFIX.length),
+    detached: false,
+    bare: false,
+    locked: false,
+    prunable: false,
+  };
+  for (const field of attributes) {
+    const separator = field.indexOf(' ');
+    const key = separator === -1 ? field : field.slice(0, separator);
+    const value = separator === -1 ? undefined : field.slice(separator + 1);
+    switch (key) {
+      case 'worktree':
+        throw new Error(WORKTREE_FORMAT_ERROR);
+      case 'HEAD':
+        if (worktree.head !== undefined || !isRevision(value)) {
+          throw new Error(WORKTREE_FORMAT_ERROR);
+        }
+        worktree.head = value;
+        break;
+      case 'branch': {
+        const branch = value?.replace(/^refs\/heads\//, '');
+        if (worktree.branch !== undefined || !branch) {
+          throw new Error(WORKTREE_FORMAT_ERROR);
+        }
+        worktree.branch = branch;
+        break;
+      }
+      case 'detached':
+      case 'bare':
+      case 'locked':
+      case 'prunable':
+        worktree[key] = true;
+        break;
+    }
+  }
+  // Git はコミット前の HEAD を全桁ゼロで表す。重複を検出できるよう、属性を読み終えてから省く。
+  if (worktree.head !== undefined && /^0+$/.test(worktree.head)) {
+    delete worktree.head;
+  }
+  return worktree;
+}
+
 export function parseNameStatus(output: string): ChangedFile[] {
   if (!output) {
     return [];

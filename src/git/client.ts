@@ -22,10 +22,12 @@ import {
   parseLog,
   parseNameStatus,
   parseTree,
+  parseWorktrees,
   type TreeEntry,
   type TreeRecord,
   type ChangedFile,
   type Commit,
+  type Worktree,
 } from '../core/gitParsing';
 import { DIFF_CONTEXT_LINES, isBinaryPatch, mapLine, type LineMapping } from '../core/diff';
 
@@ -468,6 +470,11 @@ export class GitClient {
       gitDir: resolve(this.root, gitDir.replace(/\r?\n$/, '')),
       commonDir: resolve(this.root, commonDir.replace(/\r?\n$/, '')),
     };
+  }
+  // prunable な作業ツリーは実在しないことがあるため、path は Git の出力をそのまま返す。
+  // 区切り文字やシンボリックリンクにより、realpath 済みの root と表記が異なることがある。
+  async worktrees(): Promise<Worktree[]> {
+    return parseWorktrees(await this.text(['worktree', 'list', '--porcelain', '-z']));
   }
   async ignoredPaths(paths: readonly string[]): Promise<Set<string>> {
     if (!paths.length) {

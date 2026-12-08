@@ -3,7 +3,7 @@ import { PromiseCache } from '../src/core/collections';
 import { deserialize, serialize, isReviewComment } from '../src/core/model';
 import { reviewComment as comment } from './fixtures';
 import { describe, expect, it } from 'vitest';
-import { fileSide, parseLog, parseNameStatus, parseTree } from '../src/core/gitParsing';
+import { fileSide, parseLog, parseNameStatus, parseTree, parseWorktrees } from '../src/core/gitParsing';
 import { mapLine, parseHunks, excerpt } from '../src/core/diff';
 import { snapshotDateLabel, commentExcerpt, uncommittedChangedSuffix } from '../src/core/presentation';
 
@@ -140,6 +140,89 @@ describe('core', () => {
         { status: 'A', path: 'a' },
       ]);
       expect(() => parseNameStatus('R100\0old\0')).toThrow('リネーム先がありません');
+    });
+  });
+  describe('worktree 一覧', () => {
+    const head = 'a'.repeat(40);
+    const linkedHead = 'b'.repeat(40);
+    const main = `worktree /w/main\0HEAD ${head}\0branch refs/heads/main\0\0`;
+    const worktree = {
+      path: '/w/main',
+      detached: false,
+      bare: false,
+      locked: false,
+      prunable: false,
+    };
+    const mainWorktree = { ...worktree, head, branch: 'main' };
+
+    it('空出力は空の一覧を返す', () => {
+      expect(parseWorktrees('')).toEqual([]);
+    });
+    it('本体だけの一覧と linked worktree を Git の出力順で返す', () => {
+      expect(parseWorktrees(main)).toStrictEqual([mainWorktree]);
+      expect(
+        parseWorktrees(main + `worktree /a/agent\0HEAD ${linkedHead}\0branch refs/heads/agent/fix\0\0`),
+      ).toStrictEqual([mainWorktree, { ...mainWorktree, path: '/a/agent', head: linkedHead, branch: 'agent/fix' }]);
+    });
+    it.each([
+      ['ブランチを指さない HEAD', `HEAD ${head}\0detached`, { head, detached: true }],
+      ['コミット前のブランチ', `HEAD ${'0'.repeat(40)}\0branch refs/heads/new`, { branch: 'new' }],
+      ['bare リポジトリ', 'bare', { bare: true }],
+      ['理由なしのロック', `HEAD ${head}\0branch refs/heads/lock\0locked`, { head, branch: 'lock', locked: true }],
+      [
+        '改行を含む理由付きのロック',
+        `HEAD ${head}\0branch refs/heads/lock\0locked 外付け\nディスク`,
+        { head, branch: 'lock', locked: true },
+      ],
+      [
+        '理由付きの削除候補',
+        `HEAD ${linkedHead}\0detached\0prunable gitdir file points to non-existent location`,
+        { head: linkedHead, detached: true, prunable: true },
+      ],
+      ['理由なしの削除候補', 'prunable', { prunable: true }],
+      ['64 桁の HEAD', `HEAD ${'c'.repeat(64)}`, { head: 'c'.repeat(64) }],
+      ['全桁ゼロの 64 桁 HEAD', `HEAD ${'0'.repeat(64)}\0branch refs/heads/new`, { branch: 'new' }],
+      ['ブランチ以外の ref', `HEAD ${head}\0branch refs/custom/ref`, { head, branch: 'refs/custom/ref' }],
+      ['値付きの未知キー', 'x-extra value', {}],
+      ['値なしの未知キー', 'x-flag', {}],
+    ])('属性を読む: %s', (_case, attributes, expected) => {
+      expect(parseWorktrees(`worktree /w/main\0${attributes}\0\0`)).toStrictEqual([{ ...worktree, ...expected }]);
+    });
+    it('パスの前後の空白・日本語・タブ・改行を保持する', () => {
+      const path = ' /x/日本 語\tagent\n ';
+      expect(parseWorktrees(`worktree ${path}\0HEAD ${head}\0branch refs/heads/main\0\0`)).toStrictEqual([
+        { ...mainWorktree, path },
+      ]);
+    });
+    it.each([
+      ['レコード終端なし', `worktree /x/b\0HEAD ${head}\0branch refs/heads/b\0`],
+      ['後続のレコードが途中で切れる', main + 'worktree /x/b'],
+    ])('不完全な出力を拒否する: %s', (_case, output) => {
+      expect(() => parseWorktrees(output)).toThrow('git worktree list の出力が不完全です');
+    });
+    it.each([
+      ['worktree 行なし', `HEAD ${head}\0\0`],
+      ['パスの区切りなし', 'worktree\0\0'],
+      ['空のパス', 'worktree \0\0'],
+      ['不正な HEAD', 'worktree /x/b\0HEAD xyz\0\0'],
+      ['値のない HEAD', 'worktree /x/b\0HEAD\0\0'],
+      ['空の HEAD', 'worktree /x/b\0HEAD \0\0'],
+      ['39 桁の HEAD', `worktree /x/b\0HEAD ${'a'.repeat(39)}\0\0`],
+      ['41 桁の HEAD', `worktree /x/b\0HEAD ${'a'.repeat(41)}\0\0`],
+      ['63 桁の HEAD', `worktree /x/b\0HEAD ${'a'.repeat(63)}\0\0`],
+      ['65 桁の HEAD', `worktree /x/b\0HEAD ${'a'.repeat(65)}\0\0`],
+      ['大文字の HEAD', `worktree /x/b\0HEAD ${'A'.repeat(40)}\0\0`],
+      ['値のない branch', 'worktree /x/b\0branch\0\0'],
+      ['空の branch', 'worktree /x/b\0branch \0\0'],
+      ['接頭辞だけの branch', 'worktree /x/b\0branch refs/heads/\0\0'],
+      ['worktree の重複', 'worktree /x/b\0worktree /x/c\0\0'],
+      ['HEAD の重複', `worktree /x/b\0HEAD ${'0'.repeat(40)}\0HEAD ${head}\0\0`],
+      ['branch の重複', 'worktree /x/b\0branch refs/heads/b\0branch refs/heads/c\0\0'],
+      ['空のレコード', '\0\0'],
+      ['途中の余分な空フィールド', main + '\0' + main],
+      ['末尾の余分な空フィールド', main + '\0'],
+    ])('壊れた出力を拒否する: %s', (_case, output) => {
+      expect(() => parseWorktrees(output)).toThrow('git worktree list の形式が不正です');
     });
   });
   describe('hunk と行対応（1 始まり）', () => {
