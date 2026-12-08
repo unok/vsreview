@@ -17,6 +17,7 @@ import { parseStatusUri } from '../src/core/decorations';
 import type { ReviewApi } from '../src/extension';
 import type { FileNode } from '../src/ui/files';
 import { checkExplanationFailure, checkExplanations } from './explanations';
+import { checkExternalWorktreeSelection } from './worktreeSelection';
 
 async function definition(
   uri: vscode.Uri,
@@ -793,5 +794,7 @@ export async function run(): Promise<void> {
   assert.equal(fileComments[0]?.commit, explanationMain.commit.hash);
   assert.equal(fileComments[0]?.parent, explanationMain.parent);
   assert.equal(fileComments[0]?.purpose, 'fix');
+  await writeFile(resultFile, JSON.stringify({ status: 'started', step: 'external worktree selection' }));
+  await checkExternalWorktreeSelection(api);
   await writeFile(resultFile, JSON.stringify({ status: 'passed' }));
 }

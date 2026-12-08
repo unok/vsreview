@@ -20,6 +20,8 @@ Git のコミットや GitHub の Pull Request の差分にレビューコメン
 3. 行番号付近のコメントボタンから行・範囲コメントを入力し、「修正依頼として保存」または「質問として保存」を選びます。
 4. 「AI Agent 向けにコメントをエクスポート」で範囲と形式を選びます。未保存の文書が開き、同じ内容がクリップボードに入ります。
 
+同じリポジトリの別の worktree をレビューするには、Commits の「リポジトリを選択」を開き、「他の worktree」からレビューする worktree を選びます。別の worktree の一覧には Git 2.36 以降が必要です。選んだ worktree は、ワークスペース内のリポジトリの worktree 一覧に引き続き載っていれば、ウィンドウの再読み込み後も復元されます。
+
 Agent が作業する git worktree のフォルダを開くと、その worktree の HEAD をレビューします。Agent のコミットや fixup + autosquash が終わったら、更新された Commits の先頭を展開して最新コミットを確認してください。
 
 ### コミットの一覧
@@ -166,7 +168,7 @@ pnpm exec vsce package --no-dependencies
 README の画像は `pnpm screenshots` で `docs/images/` の画像を上書きして作り直します。
 
 - `check` は Prettier、型検査、ESLint、Vitest、esbuild を実行します。`pnpm format` で整形します。
-- E2E は `which code` で解決した VS Code と、スクリプト内で起動する Xvfb を使います。実行ファイルは `VSREVIEW_CODE`、Xvfb は `VSREVIEW_XVFB` で変更できます。
+- E2E は `which code` で解決した VS Code と、スクリプト内で起動する Xvfb を使います。実行ファイルは `VSREVIEW_CODE`、Xvfb は `VSREVIEW_XVFB` で変更できます。外部 worktree の選択を検証するため、Git 2.36 以降が必要です。
 - 純粋ロジックは `src/core/`、Git / gh CLI とファイル I/O は `src/git/`、VS Code API は `src/ui/` に分離しています。
 
 E2E の構成と実装上の制限は [docs/reference.md](docs/reference.md#開発の詳細) を参照してください。

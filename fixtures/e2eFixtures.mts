@@ -1,6 +1,8 @@
 export const E2E_SCREEN_WIDTH = 1280;
 export const E2E_SCREEN_HEIGHT = 900;
 export const E2E_PULL_REQUEST_NUMBER = 12;
+export const E2E_EXTERNAL_WORKTREE_BRANCH = 'review-external';
+export const E2E_EXTERNAL_WORKTREE_FILE = 'external-review.txt';
 export const SCREENSHOT_ADDITIONAL_PULL_REQUEST_NUMBER = 11;
 export const SCREENSHOT_REVIEW_LINE = "  const name = input ?? 'world';";
 export const SCREENSHOT_EXPLANATION_BODY =
