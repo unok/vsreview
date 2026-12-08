@@ -22,10 +22,26 @@ import { basename } from 'node:path';
 import { registerCommand, showError, showInfo, showStatus } from './common';
 import { isExportRequest, exportComments, copyInstructions } from './export';
 import { workingPosition } from './navigation';
+import type { SelectedWorktree } from './selectedWorktree';
 interface SelectRepositoryOptions {
   includeWorktrees?: boolean;
   preserveSelection?: boolean;
   discover?: boolean;
+  restoredRoot?: string;
+}
+interface SelectRepositoryEffects {
+  selectedWorktree?: SelectedWorktree;
+  synchronizeEditors?: () => Promise<void>;
+}
+async function synchronizeRepositories(access: RepositoryAccess, effects: SelectRepositoryEffects): Promise<void> {
+  const known = access.all();
+  const discovery = await access.discover();
+  const saving = discovery && effects.selectedWorktree?.reconcile(access, discovery.invalidWorktrees);
+  // 既知性を失った文書は、戻り先の QuickPick が開いている間も再評価する。
+  if (known.length !== access.all().length || known.some((root) => !access.isKnown(root))) {
+    await effects.synchronizeEditors?.();
+  }
+  await saving;
 }
 interface RepositoryPick extends vscode.QuickPickItem {
   root?: string;
@@ -44,10 +60,11 @@ export async function selectRepository(
   access: RepositoryAccess,
   commitsTree: CommitsTree,
   options: SelectRepositoryOptions = {},
+  effects: SelectRepositoryEffects = {},
 ): Promise<void> {
   const isCurrent = access.beginSelection();
   if (options.discover !== false) {
-    await access.discover();
+    await synchronizeRepositories(access, effects);
   }
   if (!isCurrent()) {
     return;
@@ -69,8 +86,37 @@ export async function selectRepository(
     return;
   }
   if (options.preserveSelection && selectionKnown) {
-    await commitsTree.reload();
-    return;
+    try {
+      await commitsTree.reload();
+    } catch (error) {
+      if (isCurrent()) {
+        showError(error);
+      }
+    } finally {
+      // 確定した外部の選択は再読込が失敗しても保存し、暗黙のワークスペース選択では保存値を保つ。
+      await saveSelection(selectedRoot, { externalOnly: true });
+    }
+    if (!isCurrent()) {
+      return;
+    }
+    // 引き継いだ選択が失敗し、戻り先も外れていれば通常の候補を選び直す。
+    const root = commitsTree.git?.root;
+    if (root && access.isKnown(root)) {
+      return;
+    }
+  }
+  const restoredRoot = options.restoredRoot;
+  if (restoredRoot && access.isKnown(restoredRoot)) {
+    try {
+      await commitsTree.select(access.client(restoredRoot));
+      return;
+    } catch (error) {
+      if (!isCurrent()) {
+        return;
+      }
+      // 復元の検証は済んでいる。保存値を保ち、今回の表示は通常の候補から選ぶ。
+      showError(error);
+    }
   }
   // 起動やフォルダ変更で、外部候補の取得待ちや一覧元のエラーを持ち込まない。
   const candidates = options.includeWorktrees ? await access.worktreeCandidates(isCurrent) : [];
@@ -89,14 +135,15 @@ export async function selectRepository(
   // 外部 worktree から自動で離れず、候補が 1 件でもワークスペースへ戻れるようにする。
   const needsConfirmation =
     options.includeWorktrees && currentRoot !== undefined && currentRoot !== roots[0] && access.isKnown(currentRoot);
-  const item =
-    items.length === 1 && !needsConfirmation
-      ? items[0]
-      : await vscode.window.showQuickPick(items, { title: 'リポジトリを選択', matchOnDescription: true });
+  const requiresPick = items.length > 1 || needsConfirmation;
+  const item = requiresPick
+    ? await vscode.window.showQuickPick(items, { title: 'リポジトリを選択', matchOnDescription: true })
+    : items[0];
   if (!isCurrent()) {
     return;
   }
   let root = item?.root;
+  const wasKnown = root !== undefined && access.isKnown(root);
   if (root && item?.external) {
     try {
       root = await access.rememberWorktree(root, isCurrent);
@@ -108,10 +155,35 @@ export async function selectRepository(
     }
   }
   if (isCurrent() && root && access.isKnown(root)) {
-    await commitsTree.select(access.client(root));
+    try {
+      await commitsTree.select(access.client(root));
+      // 一時的な検証失敗でも出る起動時・フォルダ変更時の候補や、自動で戻る唯一の候補は、
+      // 利用者が外部 worktree を離れると決めたものとして扱わない。
+      if (options.includeWorktrees && requiresPick) {
+        await saveSelection(root);
+      }
+    } catch (error) {
+      if (isCurrent()) {
+        showError(error);
+      }
+    } finally {
+      if (!wasKnown && access.isKnown(root)) {
+        await effects.synchronizeEditors?.();
+      }
+    }
+  }
+
+  async function saveSelection(root: string, { externalOnly = false } = {}): Promise<void> {
+    // 履歴取得中にも後続の選択が始まるため、保存の直前に選択を照合する。
+    if (isCurrent() && commitsTree.git?.root === root && access.isKnown(root)) {
+      const workspaceRoot = access.workspaceRoots().includes(root);
+      if (!externalOnly || !workspaceRoot) {
+        await effects.selectedWorktree?.save(workspaceRoot ? undefined : root);
+      }
+    }
   }
 }
-interface RepositoryUpdate {
+interface RepositoryUpdate extends SelectRepositoryEffects {
   access: RepositoryAccess;
   commitsTree: CommitsTree;
   rewritten: RewrittenComments;
@@ -123,11 +195,14 @@ export async function updateRepository(
   app: RepositoryUpdate,
   options: SelectRepositoryOptions & { select?: boolean } = {},
 ): Promise<void> {
-  const selectedRoot = app.commitsTree.selectedRoot;
-  if (options.select || selectedRoot === undefined || !app.access.isKnown(selectedRoot)) {
-    await selectRepository(app.access, app.commitsTree, options);
-  } else {
+  let selectedRoot = app.commitsTree.selectedRoot;
+  if (!options.select && selectedRoot !== undefined && app.access.isKnown(selectedRoot)) {
     await app.commitsTree.reload();
+    // 選択を待つ間に、失敗した選択の戻り先が外れることがある。
+    selectedRoot = app.commitsTree.selectedRoot;
+  }
+  if (options.select || selectedRoot === undefined || !app.access.isKnown(selectedRoot)) {
+    await selectRepository(app.access, app.commitsTree, options, app);
   }
   void app.pullRequestsTree.reload().catch(showError);
   await app.rewritten.refresh();
@@ -136,18 +211,12 @@ export async function updateRepository(
 }
 export function registerReviewCommands(
   context: vscode.ExtensionContext,
-  app: {
+  app: RepositoryUpdate & {
     archives: RevisionArchives;
     filesTree: FilesTree;
     documents: ReviewDocuments;
     diff: ReviewDiff;
-    comments: ReviewComments;
-    commitsTree: CommitsTree;
-    rewritten: RewrittenComments;
-    access: RepositoryAccess;
-    pullRequestsTree: PullRequestsTree;
     pullRequestCommands: PullRequestCommands;
-    rewatch?: () => Promise<void>;
     explanations?: Pick<ReviewExplanations, 'load'>;
   },
 ): void {
@@ -163,7 +232,13 @@ export function registerReviewCommands(
   command('showFileTree', () => updateFileView('tree', commitsTree.git?.root));
   command('showFileList', () => updateFileView('list', commitsTree.git?.root));
   command('refresh', async () => {
-    await updateRepository(app);
+    const revalidate = access.hasExternalRoots();
+    // git worktree list が必要なのは既知の外部 worktree があるときで、選択が既知なら updateRepository は検出しない。
+    // ここで再検証し、選択が外れた場合も updateRepository で検出を繰り返さない。
+    if (revalidate) {
+      await synchronizeRepositories(access, app);
+    }
+    await updateRepository(app, { discover: !revalidate });
     // 一時的な失敗の後も、手動の更新で解説の索引と失敗の記録を読み直す。
     const root = commitsTree.git?.root;
     if (root) {

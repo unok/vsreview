@@ -31,6 +31,7 @@ import { ReviewExplanations } from './ui/explanations';
 import { ExplanationCommands, registerExplanationCommands } from './ui/explanationCommands';
 import { ExplanationView, registerExplanationViewCommands, type ExplanationViewSnapshot } from './ui/explanationView';
 import { activeDiffRef } from './ui/reviewTargets';
+import { SelectedWorktree } from './ui/selectedWorktree';
 export interface ReviewApi {
   commentsTree: CommentsTree;
   commitsTree: CommitsTree;
@@ -44,7 +45,9 @@ export interface ReviewApi {
 export async function activate(context: vscode.ExtensionContext): Promise<ReviewApi | undefined> {
   const access = new RepositoryAccess((repo) => new GitClient(repo));
   // 復元タブの初回の内容要求を解決するため、プロバイダ登録前に許可ルートを確定する。
-  await access.discover();
+  const discovery = await access.discover();
+  const selectedWorktree = new SelectedWorktree(context.workspaceState, showError);
+  const restoredRoot = await selectedWorktree.restore(access, discovery?.incompleteSources ?? false);
   const changedFiles = new ChangedFiles(access);
   const snapshots = new RevisionSnapshots(access, changedFiles);
   const archives = RevisionArchives.create(context, access, snapshots);
@@ -112,6 +115,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
     pullRequestCommands: new PullRequestCommands(pullRequestsTree, changedFiles, source, pullRequestReviews),
     rewritten,
     access,
+    selectedWorktree,
+    // 同期処理が参照するビューとキューを作ってから呼び出す。
+    synchronizeEditors: () => synchronizeEditors(),
     rewatch: () => autoRefresh.rewatch({ refresh: false }),
     explanations,
   };
@@ -151,9 +157,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
     vscode.window.createTreeView('vsreview.comments', { treeDataProvider: commentsTree }),
     vscode.workspace.registerTextDocumentContentProvider('vsreview', new RevisionProvider(access)),
     vscode.workspace.onDidChangeWorkspaceFolders(() => {
-      void updateRepository(app, { select: true, preserveSelection: true })
-        .then(() => explanationView.synchronize())
-        .catch(showError);
+      void updateRepository(app, { select: true, preserveSelection: true }).then(synchronizeEditors).catch(showError);
     }),
   );
   const editorQueue = new SerialQueue();
@@ -223,7 +227,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Review
     new ExplanationCommands({ access, changedFiles, commitsTree, pullRequestsTree, explanations }),
     explanationPermissions,
   );
-  void updateRepository(app, { select: true, discover: false }).then(synchronizeEditors).catch(showError);
+  void updateRepository(app, { select: true, discover: false, ...(restoredRoot ? { restoredRoot } : {}) })
+    .then(synchronizeEditors)
+    .catch(showError);
   void synchronizeEditors();
   return {
     commentsTree,

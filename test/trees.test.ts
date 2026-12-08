@@ -8,8 +8,10 @@ import { relativeDate } from '../src/core/presentation';
 import { describe, it, expect, vi } from 'vitest';
 import { writeFile, mkdir, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
+import { setImmediate as nextIoTurn } from 'node:timers/promises';
 import {
   waitFor,
+  deferred,
   repository,
   accessFor,
   disposeAfter,
@@ -105,6 +107,166 @@ describe('trees', () => {
       expect(history).toHaveBeenCalledTimes(1);
     }
   });
+  it.each([
+    { name: '取得中に来た再読込は選択後の履歴と未コミットの変更を表示する', failed: false },
+    { name: '取得中に来た再読込は選択の失敗後にも元の履歴を読み直す', failed: true },
+  ])('$name', async ({ failed }) => {
+    const { directory, git } = await repository();
+    const other = await repository();
+    const access = await accessFor(directory);
+    await access.discover([workspaceFolder(directory), workspaceFolder(other.directory, 1)]);
+    const tree = new CommitsTree(() => [], access, new ChangedFiles(access));
+    disposeAfter(tree);
+    await tree.select(git);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const head = other.git.head.bind(other.git);
+    vi.spyOn(other.git, 'head').mockImplementationOnce(async () => {
+      const revision = await head();
+      entered.resolve();
+      await release.promise;
+      if (failed) {
+        throw new Error('選択先の取得失敗');
+      }
+      return revision;
+    });
+    const selection = tree.select(other.git);
+    const result = Promise.allSettled([selection]);
+    await entered.promise;
+    const expected = failed ? git : other.git;
+    const reload = tree.reload({
+      captureUncommitted: (client) => createUncommittedChanges(client, '2026-12-08T00:00:00Z'),
+      onlyIfChanged: true,
+    });
+    const reloaded = Promise.allSettled([reload]);
+    try {
+      await gitAsAuthor(expected.root, ['commit', '--allow-empty', '-m', '選択開始後のコミット']);
+      await writeFile(join(expected.root, 'file'), '未コミット');
+    } finally {
+      release.resolve();
+      await result;
+    }
+    expect((await result)[0]?.status).toBe(failed ? 'rejected' : 'fulfilled');
+    expect(await reloaded).toEqual([{ status: 'fulfilled', value: undefined }]);
+    const nodes = await tree.getChildren();
+    expect(nodes.find((node) => node.kind === 'commit')).toMatchObject({
+      repo: expected.root,
+      commit: { subject: '選択開始後のコミット' },
+    });
+    expect(nodes.find((node) => node.kind === 'uncommitted')).toMatchObject({
+      repo: expected.root,
+      changes: { createdAt: '2026-12-08T00:00:00Z' },
+    });
+  });
+
+  it('取得中に来た変更時のみの再読込は、同じスナップショットでツリーを再描画しない', async () => {
+    const { directory, git } = await repository();
+    const access = await accessFor(directory);
+    const snapshot = await createUncommittedChanges(git, '2026-12-08T00:00:00Z');
+    const commits = await git.log(0, COMMIT_PAGE_SIZE + 1);
+    // Git の完了時刻に左右されず、先行する選択が再読込を止めるか確かめる。
+    vi.spyOn(git, 'head').mockResolvedValue(snapshot.head);
+    vi.spyOn(git, 'log').mockResolvedValue(commits);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const tree = new CommitsTree(
+      () => [],
+      access,
+      new ChangedFiles(access),
+      async () => {
+        entered.resolve();
+        await release.promise;
+        return snapshot;
+      },
+    );
+    disposeAfter(tree);
+    const selection = tree.select(git);
+    await entered.promise;
+    const changes = vi.fn();
+    tree.onDidChangeTreeData(changes);
+    const reload = tree.reload({ onlyIfChanged: true, captureUncommitted: () => Promise.resolve(snapshot) });
+    try {
+      expect(await Promise.race([reload, nextIoTurn('取得中')])).toBe('取得中');
+    } finally {
+      release.resolve();
+      await Promise.all([selection, reload]);
+    }
+    expect(changes).toHaveBeenCalledOnce();
+  });
+
+  it('再読込の待機中に別のリポジトリが選ばれたら、その取得も待ってから読み直す', async () => {
+    const { directory, git } = await repository();
+    const other = await repository();
+    const access = await accessFor(directory);
+    await access.discover([workspaceFolder(directory), workspaceFolder(other.directory, 1)]);
+    const firstHead = await git.head();
+    const snapshot = await createUncommittedChanges(other.git, '2026-12-08T00:00:00Z');
+    await writeFile(join(other.directory, 'file'), '後続のリポジトリの未コミット変更');
+    const refreshed = await createUncommittedChanges(other.git, snapshot.createdAt);
+    const firstCommits = await git.log(0, COMMIT_PAGE_SIZE + 1);
+    const secondCommits = await other.git.log(0, COMMIT_PAGE_SIZE + 1);
+    const tree = new CommitsTree(
+      () => [],
+      access,
+      new ChangedFiles(access),
+      () => Promise.resolve(snapshot),
+    );
+    disposeAfter(tree);
+    const firstRelease = deferred<typeof firstHead>();
+    const secondRelease = deferred<typeof snapshot.head>();
+    // 選択を待たない再読込が次の I/O ターンより先に終わるようにする。
+    vi.spyOn(git, 'head').mockResolvedValue(firstHead).mockReturnValueOnce(firstRelease.promise);
+    vi.spyOn(git, 'log').mockResolvedValue(firstCommits);
+    vi.spyOn(other.git, 'head').mockResolvedValue(snapshot.head).mockReturnValueOnce(secondRelease.promise);
+    vi.spyOn(other.git, 'log').mockResolvedValue(secondCommits);
+
+    const first = tree.select(git);
+    const reload = tree.reload({ captureUncommitted: () => Promise.resolve(refreshed) });
+    const second = tree.select(other.git);
+    try {
+      firstRelease.resolve(firstHead);
+      await first;
+      expect(await Promise.race([reload, nextIoTurn('取得中')])).toBe('取得中');
+    } finally {
+      secondRelease.resolve(snapshot.head);
+      await Promise.all([second, reload]);
+    }
+    expect(tree.git?.root).toBe(other.directory);
+    expect((await tree.getChildren())[0]).toMatchObject({
+      kind: 'uncommitted',
+      repo: other.directory,
+      changes: { unstaged: { commit: { hash: refreshed.unstaged.commit.hash } } },
+    });
+  });
+
+  it('選択の取得に失敗しても既知でなくなった直前のルートを再読込しない', async () => {
+    const { directory, git } = await repository();
+    const other = await repository();
+    const access = await accessFor(directory);
+    await access.discover([workspaceFolder(directory), workspaceFolder(other.directory, 1)]);
+    const tree = new CommitsTree(() => [], access, new ChangedFiles(access));
+    disposeAfter(tree);
+    await tree.select(git);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    vi.spyOn(other.git, 'head').mockImplementationOnce(async () => {
+      entered.resolve();
+      await release.promise;
+      throw new Error('選択先の取得失敗');
+    });
+    const selection = expect(tree.select(other.git)).rejects.toThrow('選択先の取得失敗');
+    await entered.promise;
+    try {
+      await access.discover([workspaceFolder(other.directory)]);
+    } finally {
+      release.resolve();
+      await selection;
+    }
+    await tree.reload();
+    expect(tree.git).toBeUndefined();
+    expect(await tree.getChildren()).toEqual([]);
+  });
+
   it('未コミットを区分・SHA・ファイルでまとめ、日時・変更済み・抜粋とメニューを表示する', async () => {
     const { directory, git } = await repository();
     const current = await createUncommittedChanges(git, '2026-11-14T00:00:00Z');
