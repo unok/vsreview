@@ -140,7 +140,7 @@ describe('documents', () => {
         'レビュー文書の URI またはリポジトリが不正です',
       );
       expect(await documents.targetFrom(foreign)).toBeUndefined();
-      await expect(documents.diffUris(foreign)).rejects.toThrow('ワークスペース外のリポジトリは参照できません');
+      await expect(documents.diffUris(foreign)).rejects.toThrow('ワークスペース外の未選択のリポジトリは参照できません');
       expect(await documents.targetFrom({ repo: target.repo })).toBeUndefined();
       expect(await documents.resolve(revisionUri(foreign, 'new'))).toBeUndefined();
       expect(documentRef(Uri.from({ scheme: 'vsreview', query: 'ref=bad' }) as vscode.Uri)).toBeUndefined();

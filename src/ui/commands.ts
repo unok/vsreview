@@ -6,7 +6,8 @@ import type { FilesTree } from './files';
 import * as vscode from 'vscode';
 import { updateFileView } from './fileView';
 import { isRecord, isRevision } from '../core/validation';
-import { isCommit } from '../core/gitParsing';
+import { isCommit, type Worktree } from '../core/gitParsing';
+import { detachedHeadLabel, escapeIcons, replaceDisplayControls, UNKNOWN_BRANCH_LABEL } from '../core/presentation';
 import { targetFromComment } from '../core/documents';
 import type { ReviewComments } from './comments';
 import type { ReviewDocuments } from './documents';
@@ -21,37 +22,92 @@ import { basename } from 'node:path';
 import { registerCommand, showError, showInfo, showStatus } from './common';
 import { isExportRequest, exportComments, copyInstructions } from './export';
 import { workingPosition } from './navigation';
+interface SelectRepositoryOptions {
+  includeWorktrees?: boolean;
+  preserveSelection?: boolean;
+  discover?: boolean;
+}
+interface RepositoryPick extends vscode.QuickPickItem {
+  root?: string;
+  external?: boolean;
+}
+function worktreePick({ path, branch, head, detached }: Worktree): RepositoryPick {
+  const name = branch ?? (detached ? detachedHeadLabel(head) : UNKNOWN_BRANCH_LABEL);
+  return {
+    label: escapeIcons(replaceDisplayControls(name)) || UNKNOWN_BRANCH_LABEL,
+    description: escapeIcons(replaceDisplayControls(path)),
+    root: path,
+    external: true,
+  };
+}
 export async function selectRepository(
   access: RepositoryAccess,
   commitsTree: CommitsTree,
-  options: { preserveSelection?: boolean; discover?: boolean } = {},
+  options: SelectRepositoryOptions = {},
 ): Promise<void> {
+  const isCurrent = access.beginSelection();
   if (options.discover !== false) {
     await access.discover();
   }
-  if (commitsTree.git && !access.isKnown(commitsTree.git.root)) {
+  if (!isCurrent()) {
+    return;
+  }
+  const selectedRoot = commitsTree.selectedRoot;
+  const selectionKnown = selectedRoot !== undefined && access.isKnown(selectedRoot);
+  if (selectedRoot !== undefined && !selectionKnown) {
     await commitsTree.select(undefined);
   }
-  if (options.preserveSelection && commitsTree.git && access.isKnown(commitsTree.git.root)) {
+  if (!isCurrent()) {
+    return;
+  }
+  const roots = access.workspaceRoots();
+  if (!roots.length) {
+    await commitsTree.select(undefined);
+    if (isCurrent()) {
+      showInfo('ワークスペースに Git リポジトリがありません');
+    }
+    return;
+  }
+  if (options.preserveSelection && selectionKnown) {
     await commitsTree.reload();
     return;
   }
-  const roots = access.all();
-  if (!roots.length) {
-    await commitsTree.select(undefined);
-    showInfo('ワークスペースに Git リポジトリがありません');
+  // 起動やフォルダ変更で、外部候補の取得待ちや一覧元のエラーを持ち込まない。
+  const candidates = options.includeWorktrees ? await access.worktreeCandidates(isCurrent) : [];
+  if (!isCurrent()) {
     return;
   }
-  const root =
-    roots.length === 1
-      ? roots[0]
-      : (
-          await vscode.window.showQuickPick(
-            roots.map((root) => ({ label: basename(root), description: root, root })),
-            { title: 'リポジトリを選択' },
-          )
-        )?.root;
-  if (root && access.isKnown(root)) {
+  const items: RepositoryPick[] = roots.map((root) => ({
+    label: escapeIcons(replaceDisplayControls(basename(root))),
+    description: escapeIcons(replaceDisplayControls(root)),
+    root,
+  }));
+  if (candidates.length) {
+    items.push({ label: '他の worktree', kind: vscode.QuickPickItemKind.Separator }, ...candidates.map(worktreePick));
+  }
+  const currentRoot = commitsTree.selectedRoot;
+  // 外部 worktree から自動で離れず、候補が 1 件でもワークスペースへ戻れるようにする。
+  const needsConfirmation =
+    options.includeWorktrees && currentRoot !== undefined && currentRoot !== roots[0] && access.isKnown(currentRoot);
+  const item =
+    items.length === 1 && !needsConfirmation
+      ? items[0]
+      : await vscode.window.showQuickPick(items, { title: 'リポジトリを選択', matchOnDescription: true });
+  if (!isCurrent()) {
+    return;
+  }
+  let root = item?.root;
+  if (root && item?.external) {
+    try {
+      root = await access.rememberWorktree(root, isCurrent);
+    } catch (error) {
+      if (isCurrent()) {
+        showError(error);
+      }
+      return;
+    }
+  }
+  if (isCurrent() && root && access.isKnown(root)) {
     await commitsTree.select(access.client(root));
   }
 }
@@ -65,9 +121,10 @@ interface RepositoryUpdate {
 }
 export async function updateRepository(
   app: RepositoryUpdate,
-  options: { select?: boolean; preserveSelection?: boolean; discover?: boolean } = {},
+  options: SelectRepositoryOptions & { select?: boolean } = {},
 ): Promise<void> {
-  if (options.select || !app.commitsTree.git || !app.access.isKnown(app.commitsTree.git.root)) {
+  const selectedRoot = app.commitsTree.selectedRoot;
+  if (options.select || selectedRoot === undefined || !app.access.isKnown(selectedRoot)) {
     await selectRepository(app.access, app.commitsTree, options);
   } else {
     await app.commitsTree.reload();
@@ -113,7 +170,7 @@ export function registerReviewCommands(
       await app.explanations?.load(root);
     }
   });
-  command('selectRepository', () => updateRepository(app, { select: true }));
+  command('selectRepository', () => updateRepository(app, { select: true, includeWorktrees: true }));
   command('refreshPullRequests', () => app.pullRequestsTree.reload());
   command('openPullRequest', (node) => app.pullRequestCommands.open(node, diff));
   command('openPullRequestNumber', () => app.pullRequestCommands.openNumber(diff));

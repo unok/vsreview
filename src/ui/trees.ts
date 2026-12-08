@@ -68,6 +68,9 @@ export class CommitsTree implements vscode.TreeDataProvider<CommitNode>, vscode.
   get git(): GitClient | undefined {
     return this.repository;
   }
+  get selectedRoot(): string | undefined {
+    return this.selected?.root;
+  }
   rerender(): void {
     this.treeDataChanged.fire(undefined);
   }

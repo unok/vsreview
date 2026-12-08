@@ -1374,7 +1374,7 @@ describe('comments', () => {
     await service.refresh();
     disposeAfter(service);
     await expect(service.addFileComment({ ...target, repo: '/outside' })).rejects.toThrow(
-      'ワークスペース外のリポジトリは参照できません',
+      'ワークスペース外の未選択のリポジトリは参照できません',
     );
     expect(window.createInputBox).not.toHaveBeenCalled();
     expect(state.writes).toEqual([]);

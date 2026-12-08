@@ -9,7 +9,13 @@ import {
 import { commitKey, reviewGroupKey } from '../core/comparisons';
 import * as vscode from 'vscode';
 import { groupBy } from '../core/collections';
-import { shortHash, escapeIcons, replaceDisplayControls, UNCOMMITTED_LABEL } from '../core/presentation';
+import {
+  detachedHeadLabel,
+  shortHash,
+  escapeIcons,
+  replaceDisplayControls,
+  UNCOMMITTED_LABEL,
+} from '../core/presentation';
 import { exportMarkdown, exportJson, UNKNOWN_VALUE } from '../core/export';
 import { isRecord, isPositiveInteger } from '../core/validation';
 import { showError, showInfo, showStatus } from './common';
@@ -170,7 +176,7 @@ async function exportContent(
     }
     try {
       const branch = await access.client(repo).branch();
-      branches.set(repo, 'name' in branch ? branch.name : `detached HEAD (${shortHash(branch.head)})`);
+      branches.set(repo, 'name' in branch ? branch.name : detachedHeadLabel(branch.head));
     } catch (error) {
       branches.set(repo, UNKNOWN_VALUE);
       showError(error);

@@ -2,6 +2,7 @@ import type { CommentPurpose, ReviewComment } from './model';
 import type { UncommittedKind } from './uncommitted';
 export const UNCOMMITTED_LABEL = '未コミットの変更';
 export const UNCOMMITTED_CHANGED_LABEL = '内容が変更済み';
+export const UNKNOWN_BRANCH_LABEL = 'ブランチ不明';
 const UNKNOWN_DATE_LABEL = '日時不明';
 export const UNCOMMITTED_KIND_LABELS = { staged: 'ステージ済み', unstaged: '未ステージ' };
 export function uncommittedLabel(kind: UncommittedKind): string {
@@ -14,6 +15,9 @@ const SECONDS_PER_HOUR = SECONDS_PER_MINUTE * 60;
 const SECONDS_PER_DAY = SECONDS_PER_HOUR * 24;
 export function shortHash(hash: string): string {
   return hash.slice(0, SHORT_HASH_LENGTH);
+}
+export function detachedHeadLabel(head?: string): string {
+  return head ? `detached HEAD (${shortHash(head)})` : 'detached HEAD';
 }
 export function locationLabel(comment: Pick<ReviewComment, 'side' | 'startLine' | 'endLine'>): string {
   return comment.side === 'file' ? 'ファイル全体' : `${comment.side} L${comment.startLine}-L${comment.endLine}`;

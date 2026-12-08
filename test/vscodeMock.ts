@@ -93,6 +93,7 @@ export class TreeItem {
   ) {}
 }
 export const TreeItemCollapsibleState = { None: 0, Collapsed: 1, Expanded: 2 };
+export const QuickPickItemKind = { Separator: -1, Default: 0 };
 export const CommentMode = { Editing: 0, Preview: 1 };
 export const CommentThreadState = { Unresolved: 0, Resolved: 1 };
 export const TextEditorRevealType = { InCenter: 0 };
