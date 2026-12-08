@@ -49,6 +49,7 @@ export class CommitsTree implements vscode.TreeDataProvider<CommitNode>, vscode.
   private refreshGeneration = 0;
   private repository: GitClient | undefined;
   private selected: GitClient | undefined;
+  private pendingSelection: Promise<void> | undefined;
   private refreshing = false;
   private revision: string | undefined;
   private uncommitted: UncommittedChanges | undefined;
@@ -79,9 +80,31 @@ export class CommitsTree implements vscode.TreeDataProvider<CommitNode>, vscode.
       this.access.assertKnown(git.root);
     }
     this.selected = git;
-    await this.reload();
+    const selection = this.refresh({});
+    this.pendingSelection = selection;
+    try {
+      await selection;
+    } catch (error) {
+      // 取得に失敗した選択を、次の再読込で暗黙に確定しない。
+      if (this.pendingSelection === selection) {
+        this.selected = this.repository && this.access.isKnown(this.repository.root) ? this.repository : undefined;
+      }
+      throw error;
+    } finally {
+      if (this.pendingSelection === selection) {
+        this.pendingSelection = undefined;
+      }
+    }
   }
   async reload(options: { captureUncommitted?: CaptureUncommitted; onlyIfChanged?: boolean } = {}): Promise<void> {
+    // 更新が履歴取得を追い越すと、選択元が確定を確認できない。
+    // 選択失敗の通知は選択元に任せ、待機中に始まった次の選択も追い越さない。
+    while (this.pendingSelection) {
+      await this.pendingSelection.catch(() => undefined);
+    }
+    await this.refresh(options);
+  }
+  private async refresh(options: { captureUncommitted?: CaptureUncommitted; onlyIfChanged?: boolean }): Promise<void> {
     const git = this.selected;
     const generation = ++this.refreshGeneration;
     this.refreshing = true;

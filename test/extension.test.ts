@@ -6,6 +6,7 @@ import { revisionRef, targetFromComment } from '../src/core/documents';
 import { GhClient } from '../src/git/gh';
 import { statusUri } from '../src/ui/decorations';
 import { GitClient, runGit } from '../src/git/client';
+import * as uncommitted from '../src/git/uncommitted';
 import type * as vscode from 'vscode';
 import {
   workspaceFolder,
@@ -15,6 +16,7 @@ import {
   MemoryState,
   KeyedState,
   archiveClock,
+  gitProcesses,
   temporaryDirectory,
   repository,
   pullRequestRepository,
@@ -881,10 +883,14 @@ describe('extension', () => {
       expect(await api!.commitsTree.getChildren()).toMatchObject([{ commit: { subject: 'one' } }]);
     });
     it('起動と手動更新は検出・一覧・到達判定を二重実行しない', async () => {
-      const { directory } = await repository();
+      const { directory, git } = await repository();
       await writeFile(join(directory, 'file'), 'one');
       await commitAll(directory, 'one');
       workspace.workspaceFolders = [workspaceFolder(directory)];
+      // 合成コミット用の git log を履歴の取得回数から除くため、スナップショットを先に用意する。
+      const snapshot = await uncommitted.captureUncommittedChanges(git);
+      vi.spyOn(uncommitted, 'captureUncommittedChanges').mockResolvedValue(snapshot);
+      const processes = gitProcesses();
       vi.useFakeTimers();
       const discovered = vi.spyOn(RepositoryAccess.prototype, 'discover');
       const reloaded = vi.spyOn(CommitsTree.prototype, 'reload');
@@ -893,7 +899,12 @@ describe('extension', () => {
       await waitFor(() => expect(watchers.some((watcher) => !watcher.disposed)).toBe(true));
       await vi.advanceTimersByTimeAsync(AUTO_REFRESH_DEBOUNCE_MS * 2);
       expect(discovered).toHaveBeenCalledTimes(1);
-      expect(reloaded).toHaveBeenCalledTimes(1);
+      expect(
+        processes.mock.calls.filter(
+          ([, args]) => Array.isArray(args) && args.includes(directory) && args.includes('log'),
+        ),
+      ).toHaveLength(1);
+      expect(await api.commitsTree.getChildren()).toMatchObject([{ commit: { subject: 'one' } }]);
       expect(rewritten).toHaveBeenCalledTimes(1);
       reloaded.mockClear();
       rewritten.mockClear();
