@@ -188,13 +188,25 @@ export class ReviewDocuments {
 
   async diffUris(target: FileTarget): Promise<{ left: vscode.Uri; right: vscode.Uri }> {
     this.access.assertKnown(target.repo);
-    const [left, right] = await Promise.all([
-      this.sideUri(revisionRef(target, 'old')),
-      this.sideUri(revisionRef(target, 'new')),
-    ]);
-    const pair = { left, right };
-    await this.archives.rememberPair(pair.left, pair.right, revisionRef(target, 'old'));
+    const oldRef = revisionRef(target, 'old');
+    const newRef = revisionRef(target, 'new');
+    const [left, right] = await Promise.all([this.sideUri(oldRef), this.sideUri(newRef)]);
+    const pair = {
+      left,
+      // 旧側の展開を待つ間に、作業ツリーのファイルが通常タブで開くことがある。
+      right:
+        isWorkingTreeUri(newRef.repo, newRef.path, right) && this.hasConflictingNormalTab(right)
+          ? await this.revisionFileUri(newRef)
+          : right,
+    };
+    await this.archives.rememberPair(pair.left, pair.right, oldRef);
     return pair;
+  }
+
+  private hasConflictingNormalTab(uri: vscode.Uri): boolean {
+    // 新しい差分をプレビューで開く場合だけ、アクティブなグループのプレビュータブは置き換わる。
+    const key = uri.toString();
+    return normalTabUris({ excludeActivePreviewForDiff: uri }).some((tabUri) => tabUri.toString() === key);
   }
 
   private async sideUri(ref: DocumentRef): Promise<vscode.Uri> {
@@ -205,12 +217,13 @@ export class ReviewDocuments {
     if (!ref.empty) {
       // 旧側は作業ツリーの編集から隔離し、履歴の表示内容を固定する。
       if (ref.side === 'new' && (await this.matchesWorkingTree(ref))) {
-        return vscode.Uri.file(repoFile(ref.repo, ref.path));
+        const workingUri = vscode.Uri.file(repoFile(ref.repo, ref.path));
+        // 通常タブと URI を共有すると、canShowComments が差分側の行コメントも非表示にする。
+        if (!this.hasConflictingNormalTab(workingUri)) {
+          return workingUri;
+        }
       }
-      const expanded = await this.archives.uri(ref);
-      if (expanded) {
-        return expanded;
-      }
+      return this.revisionFileUri(ref);
     }
     return revisionUri(ref, ref.side);
   }
