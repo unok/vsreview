@@ -12,18 +12,22 @@ export function allTabUris(): vscode.Uri[] {
 }
 
 export function normalTabUris({
-  excludeActivePreviewForDiff,
-}: { excludeActivePreviewForDiff?: vscode.Uri } = {}): vscode.Uri[] {
+  previewDiff,
+}: { previewDiff?: { left?: vscode.Uri | undefined; right: vscode.Uri } } = {}): vscode.Uri[] {
   const { all, activeTabGroup } = vscode.window.tabGroups;
-  const modifiedUri = excludeActivePreviewForDiff?.toString();
+  const originalUri = previewDiff?.left?.toString();
+  const modifiedUri = previewDiff?.right.toString();
   const existingDiff =
-    modifiedUri !== undefined &&
+    originalUri !== undefined &&
     all.some((group) =>
       group.tabs.some(
-        ({ input }) => input instanceof vscode.TabInputTextDiff && input.modified.toString() === modifiedUri,
+        ({ input }) =>
+          input instanceof vscode.TabInputTextDiff &&
+          input.original.toString() === originalUri &&
+          input.modified.toString() === modifiedUri,
       ),
     );
-  const activeGroup = modifiedUri !== undefined && !existingDiff ? activeTabGroup : undefined;
+  const activeGroup = previewDiff && !existingDiff ? activeTabGroup : undefined;
   return all.flatMap((group) =>
     group.tabs
       .filter((tab) => group !== activeGroup || !tab.isPreview)

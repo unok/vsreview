@@ -195,7 +195,7 @@ export class ReviewDocuments {
       left,
       // 旧側の展開を待つ間に、作業ツリーのファイルが通常タブで開くことがある。
       right:
-        isWorkingTreeUri(newRef.repo, newRef.path, right) && this.hasConflictingNormalTab(right)
+        isWorkingTreeUri(newRef.repo, newRef.path, right) && this.hasConflictingNormalTab(right, left)
           ? await this.revisionFileUri(newRef)
           : right,
     };
@@ -203,10 +203,10 @@ export class ReviewDocuments {
     return pair;
   }
 
-  private hasConflictingNormalTab(uri: vscode.Uri): boolean {
+  private hasConflictingNormalTab(right: vscode.Uri, left?: vscode.Uri): boolean {
     // 新しい差分をプレビューで開く場合だけ、アクティブなグループのプレビュータブは置き換わる。
-    const key = uri.toString();
-    return normalTabUris({ excludeActivePreviewForDiff: uri }).some((tabUri) => tabUri.toString() === key);
+    const key = right.toString();
+    return normalTabUris({ previewDiff: { left, right } }).some((tabUri) => tabUri.toString() === key);
   }
 
   private async sideUri(ref: DocumentRef): Promise<vscode.Uri> {

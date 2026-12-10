@@ -159,7 +159,9 @@ describe('documents', () => {
         expect(await documents.canShowComments(workingUri)).toBe(false);
 
         const otherUri = Uri.file(join(target.repo, 'other.ts')) as vscode.Uri;
-        window.tabGroups.activeTabGroup.tabs.push({ input: new TabInputTextDiff(workingUri, otherUri) });
+        window.tabGroups.activeTabGroup.tabs.push({
+          input: new TabInputTextDiff(revisionUri(target, 'old'), otherUri),
+        });
         expect((await documents.diffUris(target)).right.toString()).toBe(workingUri.toString());
       });
 
@@ -228,6 +230,22 @@ describe('documents', () => {
         expect(await documents.isCommentable(textDocument(right, 'line\nnew\n'))).toBe(true);
       });
     });
+    it('右側だけが一致する差分タブがあっても作業ツリーを使い、展開確認を出さない', async () => {
+      const { target, documents } = await fixtureWithArchive('A');
+      const workingUri = Uri.file(join(target.repo, target.file.path)) as vscode.Uri;
+      const preview = { input: new TabInputText(workingUri), isPreview: true };
+      const otherDiff = { input: new TabInputTextDiff(revisionUri(target, 'new'), workingUri), isPreview: false };
+      const activeGroup = window.tabGroups.activeTabGroup;
+      activeGroup.activeTab = preview;
+      activeGroup.tabs = [preview, otherDiff];
+
+      const { right } = await documents.diffUris(target);
+      expect({ right: right.toString(), warnings: warning.mock.calls }).toEqual({
+        right: workingUri.toString(),
+        warnings: [],
+      });
+    });
+
     it('旧側の展開待ちに同じファイルの通常タブが開いた場合は右側も展開先を使う', async () => {
       const { target, git, documents } = await fixtureWithArchive();
       const waitingForPermission = deferred<void>();
