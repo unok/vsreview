@@ -7,18 +7,35 @@ import {
   reviewComment,
   gitProcesses,
   disposeAfter,
+  extensionContext,
+  KeyedState,
+  revisionSnapshots,
+  temporaryDirectory,
+  deferred,
 } from './fixtures';
 import { deserialize, serialize } from '../src/core/model';
 import { ChangedFiles } from '../src/ui/repositories';
 import type * as vscode from 'vscode';
-import { textDocument, window, activateTab, TabInputTextDiff, TabInputText, docs, Uri } from './vscodeMock';
+import {
+  textDocument,
+  window,
+  workspace,
+  activateTab,
+  TabInputTextDiff,
+  TabInputText,
+  docs,
+  Uri,
+  warning,
+} from './vscodeMock';
 import { CommitsTree } from '../src/ui/trees';
 import { GitClient } from '../src/git/client';
+import * as gitPaths from '../src/git/paths';
 import { describe, it, expect, vi } from 'vitest';
-import { writeFile, unlink, symlink, rename } from 'node:fs/promises';
+import { readFile, writeFile, unlink, symlink, rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { commitAll } from './gitFixtures';
 import { ReviewDocuments, AMBIGUOUS_REVIEW_TARGET, CONTENT_CACHE_LIMIT } from '../src/ui/documents';
+import { RevisionArchives } from '../src/ui/revisionArchives';
 import { revisionUri, documentRef, RevisionProvider } from '../src/ui/revisions';
 import { targetFromComment, isFileTarget, revisionRef } from '../src/core/documents';
 import { createUncommittedChanges } from '../src/git/uncommitted';
@@ -44,6 +61,7 @@ describe('documents', () => {
     const archives = revisionArchives(access);
     const expand = vi.spyOn(archives, 'uri').mockResolvedValue(Uri.file('/expanded') as vscode.Uri);
     const documents = new ReviewDocuments(access, archives);
+    activateTab(new TabInputText(Uri.file(join(directory, 'a.ts')) as vscode.Uri));
     const pair = await documents.diffUris(target);
     expect([pair.left.scheme, pair.right.scheme]).toEqual(['vsreview', 'vsreview']);
     expect(expand).not.toHaveBeenCalled();
@@ -86,23 +104,197 @@ describe('documents', () => {
     expect(revisionUri(targetFromComment(saved), 'new').toString()).toBe(pair.right.toString());
   });
   describe('コミットの文書', () => {
-    async function fixture() {
+    async function fixture(status: 'A' | 'M' = 'M') {
       const { directory, git } = await repository();
       await writeFile(join(directory, 'main.ts'), 'line\n');
       await commitAll(directory, 'initial');
       const old = (await git.log(0, 10))[0]!;
-      await writeFile(join(directory, 'main.ts'), 'line\nnew\n');
+      const path = status === 'A' ? 'added.ts' : 'main.ts';
+      await writeFile(join(directory, path), 'line\nnew\n');
       await commitAll(directory, 'head');
       const commit = (await git.log(0, 10))[0]!;
       const target = {
         repo: directory,
         commit,
         parent: await git.parent(commit),
-        file: { path: 'main.ts', status: 'M' as const },
+        file: { path, status },
       };
       const access = await accessFor(directory);
       return { directory, git, old, target, access, documents: reviewDocuments(access) };
     }
+
+    async function fixtureWithArchive(status: 'A' | 'M' = 'M') {
+      const { target, access, git } = await fixture(status);
+      const context = extensionContext(new KeyedState(), {
+        storageUri: Uri.file(await temporaryDirectory()) as vscode.Uri,
+      });
+      const archives = RevisionArchives.create(context, access, revisionSnapshots(access));
+      await archives.initialize();
+      return { target, git, documents: new ReviewDocuments(access, archives) };
+    }
+
+    describe.each(['A', 'M'] as const)('状態 %s の差分 URI', (status) => {
+      it('通常タブがない場合、別ファイルの通常タブがある場合、同じファイルが差分タブにだけある場合は作業ツリーを使う', async () => {
+        const { target, documents } = await fixture(status);
+        const workingUri = Uri.file(join(target.repo, target.file.path));
+        const pair = await documents.diffUris(target);
+        expect(pair.left.toString()).toBe(revisionUri(target, 'old').toString());
+        expect(pair.right.toString()).toBe(workingUri.toString());
+
+        activateTab(new TabInputText(Uri.file(join(target.repo, 'other.ts')) as vscode.Uri));
+        expect((await documents.diffUris(target)).right.toString()).toBe(workingUri.toString());
+
+        activateTab(new TabInputTextDiff(pair.left, pair.right));
+        expect((await documents.diffUris(target)).right.toString()).toBe(workingUri.toString());
+      });
+
+      it('アクティブなグループで同じファイルをプレビュー表示している場合は作業ツリーを使う', async () => {
+        const { target, documents } = await fixture(status);
+        const workingUri = Uri.file(join(target.repo, target.file.path)) as vscode.Uri;
+        const tab = { input: new TabInputText(workingUri), isPreview: true };
+        window.tabGroups.activeTabGroup.activeTab = tab;
+        window.tabGroups.activeTabGroup.tabs = [tab];
+
+        expect((await documents.diffUris(target)).right.toString()).toBe(workingUri.toString());
+        expect(await documents.canShowComments(workingUri)).toBe(false);
+
+        const otherUri = Uri.file(join(target.repo, 'other.ts')) as vscode.Uri;
+        window.tabGroups.activeTabGroup.tabs.push({
+          input: new TabInputTextDiff(revisionUri(target, 'old'), otherUri),
+        });
+        expect((await documents.diffUris(target)).right.toString()).toBe(workingUri.toString());
+      });
+
+      it.each([true, false])('既存の差分を開き直すと行コメントを付けられる（同じグループ: %s）', async (sameGroup) => {
+        const { target, documents } = await fixture(status);
+        const { left, right: workingUri } = await documents.diffUris(target);
+        const preview = { input: new TabInputText(workingUri), isPreview: true };
+        const diff = { input: new TabInputTextDiff(left, workingUri), isPreview: false };
+        const activeGroup = window.tabGroups.activeTabGroup;
+        activeGroup.activeTab = preview;
+        activeGroup.tabs = [preview];
+        if (sameGroup) {
+          activeGroup.tabs.push(diff);
+        } else {
+          window.tabGroups.all.push({ activeTab: diff, tabs: [diff] });
+        }
+
+        expect(await documents.isCommentable(textDocument(workingUri, 'line\nnew\n'))).toBe(false);
+        const { right } = await documents.diffUris(target);
+        expect(right.toString()).toBe(revisionUri(target, 'new').toString());
+        expect(await documents.isCommentable(textDocument(right, 'line\nnew\n'))).toBe(true);
+      });
+
+      it('別グループのプレビュータブがある間はコメントできる仮想文書を使い、閉じると作業ツリーに戻る', async () => {
+        const { target, documents } = await fixture(status);
+        const workingUri = Uri.file(join(target.repo, target.file.path)) as vscode.Uri;
+        const tab = { input: new TabInputText(workingUri), isPreview: true };
+        window.tabGroups.all.push({ activeTab: tab, tabs: [tab] });
+
+        const { left, right } = await documents.diffUris(target);
+        expect(left.toString()).toBe(revisionUri(target, 'old').toString());
+        expect(right.toString()).toBe(revisionUri(target, 'new').toString());
+        expect(await documents.isCommentable(textDocument(right, 'line\nnew\n'))).toBe(true);
+
+        window.tabGroups.all.pop();
+        expect((await documents.diffUris(target)).right.toString()).toBe(workingUri.toString());
+      });
+
+      it('同じファイルの通常タブがあり、展開を許可するとコメントできる展開先を開く', async () => {
+        const { target, documents } = await fixtureWithArchive(status);
+        const tab = {
+          input: new TabInputText(Uri.file(join(target.repo, target.file.path)) as vscode.Uri),
+          isPreview: false,
+        };
+        window.tabGroups.activeTabGroup.activeTab = tab;
+        window.tabGroups.activeTabGroup.tabs = [tab];
+        warning.mockResolvedValue('許可');
+
+        const { left, right } = await documents.diffUris(target);
+        expect(warning).toHaveBeenCalledTimes(1);
+        expect(right.scheme).toBe('file');
+        expect(await documents.isExpanded(right)).toBe(true);
+        expect(await readFile(right.fsPath, 'utf8')).toBe('line\nnew\n');
+        window.tabGroups.all.push({ activeTab: undefined, tabs: [{ input: new TabInputTextDiff(left, right) }] });
+        expect(await documents.isCommentable(textDocument(right, 'line\nnew\n'))).toBe(true);
+      });
+
+      it('同じファイルの通常タブがあり、展開を拒否するとコメントできる仮想文書を開く', async () => {
+        const { target, documents } = await fixtureWithArchive(status);
+        activateTab(new TabInputText(Uri.file(join(target.repo, target.file.path)) as vscode.Uri));
+        warning.mockResolvedValue('拒否');
+
+        const { right } = await documents.diffUris(target);
+        expect(warning).toHaveBeenCalledTimes(1);
+        expect(right.toString()).toBe(revisionUri(target, 'new').toString());
+        expect(await documents.isCommentable(textDocument(right, 'line\nnew\n'))).toBe(true);
+      });
+    });
+    it('右側だけが一致する差分タブがあっても作業ツリーを使い、展開確認を出さない', async () => {
+      const { target, documents } = await fixtureWithArchive('A');
+      const workingUri = Uri.file(join(target.repo, target.file.path)) as vscode.Uri;
+      const preview = { input: new TabInputText(workingUri), isPreview: true };
+      const otherDiff = { input: new TabInputTextDiff(revisionUri(target, 'new'), workingUri), isPreview: false };
+      const activeGroup = window.tabGroups.activeTabGroup;
+      activeGroup.activeTab = preview;
+      activeGroup.tabs = [preview, otherDiff];
+
+      const { right } = await documents.diffUris(target);
+      expect({ right: right.toString(), warnings: warning.mock.calls }).toEqual({
+        right: workingUri.toString(),
+        warnings: [],
+      });
+    });
+
+    it('旧側の展開待ちに同じファイルの通常タブが開いた場合は右側も展開先を使う', async () => {
+      const { target, git, documents } = await fixtureWithArchive();
+      const waitingForPermission = deferred<void>();
+      const permission = deferred<string>();
+      const workingUri = Uri.file(join(target.repo, target.file.path)) as vscode.Uri;
+      const content = await git.content(target.commit.hash, target.file.path);
+      await workspace.openTextDocument(workingUri);
+      // 右側の作業ツリー照合に必要な I/O を先に終え、旧側の展開許可だけを保留する。
+      vi.spyOn(GitClient.prototype, 'matchesWorking').mockResolvedValueOnce(true);
+      vi.spyOn(GitClient.prototype, 'content').mockResolvedValueOnce(content);
+      vi.spyOn(gitPaths, 'isRealFileWithin').mockResolvedValueOnce(true);
+      warning.mockImplementation(() => {
+        waitingForPermission.resolve();
+        return permission.promise;
+      });
+
+      const pending = documents.diffUris(target);
+      await waitingForPermission.promise;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      activateTab(new TabInputText(workingUri));
+      permission.resolve('許可');
+
+      const { left, right } = await pending;
+      expect(await documents.isExpanded(left)).toBe(true);
+      expect(await documents.isExpanded(right)).toBe(true);
+    });
+
+    it('削除差分の旧側と空の新側は、同じパスの通常タブの影響を受けない', async () => {
+      const { target, git, documents } = await fixtureWithArchive();
+      const path = join(target.repo, target.file.path);
+      await unlink(path);
+      await commitAll(target.repo, 'delete');
+      const [commit] = await git.log(0, 1);
+      const deleted = {
+        ...target,
+        commit: commit!,
+        parent: target.commit.hash,
+        file: { ...target.file, status: 'D' as const },
+      };
+      await writeFile(path, 'line\nnew\n');
+      activateTab(new TabInputText(Uri.file(path) as vscode.Uri));
+      warning.mockResolvedValue('許可');
+
+      const { left, right } = await documents.diffUris(deleted);
+      expect(await documents.isExpanded(left)).toBe(true);
+      expect(await readFile(left.fsPath, 'utf8')).toBe('line\nnew\n');
+      expect(right.toString()).toBe(revisionUri(deleted, 'new').toString());
+      expect(await documents.isExpanded(right)).toBe(false);
+    });
     it('一致する右側だけ実ファイルにし、左側と過去の異なる内容は仮想文書にする', async () => {
       const { target, documents, old, git, access } = await fixture();
       const current = await documents.diffUris(target);
